@@ -2,3 +2,7 @@
 samples/
 output/
 __pycache__/
+*.mp4
+*.mkv
+*.wav
+.env
