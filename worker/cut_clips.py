@@ -17,8 +17,8 @@ from pathlib import Path
 Facecam = tuple[float, float, float, float]
 
 SHAPES = {
-    "vertical": "crop=ih*9/16:ih,scale=1080:1920",
-    "square": "crop=ih:ih,scale=1080:1080",
+    "vertical": "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale=1080:1920",
+    "square": "crop='min(iw,ih)':'min(iw,ih)',scale=1080:1080",
     "horizontal": "scale=1920:1080",
 }
 
@@ -109,7 +109,10 @@ def cut(
             "-filter_complex",
             (
                 f"[0:v]split=2[face_src][game_src];"
-                f"[face_src]crop=iw*{width}:ih*{height}:iw*{x}:ih*{y},"
+                f"[face_src]crop=w='min(iw,max(2,trunc(iw*{width}/2)*2))':"
+                f"h='min(ih,max(2,trunc(ih*{height}/2)*2))':"
+                f"x='min(iw-ow,max(0,trunc(iw*{x})))':"
+                f"y='min(ih-oh,max(0,trunc(ih*{y})))',"
                 "scale=1080:640:force_original_aspect_ratio=increase,"
                 "crop=1080:640[face];"
                 "[game_src]scale=1080:1280:force_original_aspect_ratio=increase,"
@@ -120,7 +123,13 @@ def cut(
         ])
     else:
         cmd.extend(["-vf", SHAPES[shape]])
-    cmd.extend(["-c:v", "libx264", "-c:a", "aac", str(out)])
+    cmd.extend([
+        "-c:v", "libx264",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-movflags", "+faststart",
+        str(out),
+    ])
     subprocess.run(cmd, check=True)
 
 

@@ -1,7 +1,9 @@
 package com.clipaclip.api;
 
+import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -34,11 +36,20 @@ public class WebConfiguration implements WebMvcConfigurer {
             public boolean preHandle(
                     HttpServletRequest request,
                     HttpServletResponse response,
-                    Object handler) throws Exception {
+                    Object handler) throws IOException {
                 if ("OPTIONS".equalsIgnoreCase(request.getMethod())) {
                     return true;
                 }
-                if (!accessTokenService.isValid(request.getHeader("X-Access-Token"))) {
+                String token = request.getHeader("X-Access-Token");
+                if (token == null && request.getCookies() != null) {
+                    for (Cookie cookie : request.getCookies()) {
+                        if ("clipaclip-token".equals(cookie.getName())) {
+                            token = cookie.getValue();
+                            break;
+                        }
+                    }
+                }
+                if (!accessTokenService.isValid(token)) {
                     response.setStatus(401);
                     response.setContentType(MediaType.APPLICATION_JSON_VALUE);
                     response.getWriter().write("{\"error\":\"Unauthorized\"}");

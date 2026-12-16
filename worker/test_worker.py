@@ -77,8 +77,24 @@ class ClipCutTests(unittest.TestCase):
             command = run.call_args.args[0]
             self.assertEqual(command[command.index("-ss") + 1], "03:12")
             self.assertEqual(command[command.index("-t") + 1], "30")
-            self.assertIn("crop=ih:ih,scale=1080:1080", command)
+            self.assertIn("crop='min(iw,ih)':'min(iw,ih)',scale=1080:1080", command)
             self.assertTrue(output.parent.is_dir())
+
+    def test_portrait_and_landscape_shapes_use_bounded_crops(self) -> None:
+        expected_filters = {
+            "vertical": "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale=1080:1920",
+            "square": "crop='min(iw,ih)':'min(iw,ih)',scale=1080:1080",
+            "horizontal": "scale=1920:1080",
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            video = root / "input.mp4"
+            video.touch()
+            for shape, expected_filter in expected_filters.items():
+                with self.subTest(shape=shape), patch("worker.cut_clips.subprocess.run") as run:
+                    cut(video, "00:00", 15, root / f"{shape}.mp4", shape=shape)
+                    command = run.call_args.args[0]
+                    self.assertIn(expected_filter, command)
 
     def test_facecam_cut_builds_vertical_split_filter(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -92,11 +108,33 @@ class ClipCutTests(unittest.TestCase):
 
             command = run.call_args.args[0]
             filter_graph = command[command.index("-filter_complex") + 1]
-            self.assertIn("crop=iw*0.3:ih*0.4:iw*0.1:ih*0.2", filter_graph)
+            self.assertIn("trunc(iw*0.3/2)*2", filter_graph)
+            self.assertIn("trunc(ih*0.4/2)*2", filter_graph)
+            self.assertIn("trunc(iw*0.1)", filter_graph)
+            self.assertIn("trunc(ih*0.2)", filter_graph)
             self.assertIn("scale=1080:640:force_original_aspect_ratio=increase", filter_graph)
             self.assertIn("scale=1080:1280:force_original_aspect_ratio=increase", filter_graph)
             self.assertIn("vstack=inputs=2,setsar=1", filter_graph)
             self.assertIn("-map", command)
+            self.assertEqual(command[command.index("-pix_fmt") + 1], "yuv420p")
+            self.assertEqual(command[command.index("-movflags") + 1], "+faststart")
+
+    def test_facecam_crop_is_safe_for_tiny_valid_regions(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            video = root / "input.mp4"
+            video.touch()
+
+            with patch("worker.cut_clips.subprocess.run") as run:
+                cut(video, "00:00", 15, root / "clip.mp4", facecam=(0, 0, 1e-12, 1e-12))
+
+            filter_graph = run.call_args.args[0][
+                run.call_args.args[0].index("-filter_complex") + 1
+            ]
+            self.assertIn("max(2,trunc(iw*1e-12/2)*2)", filter_graph)
+            self.assertIn("max(2,trunc(ih*1e-12/2)*2)", filter_graph)
+            self.assertIn("min(iw-ow,max(0,trunc(iw*0.0)))", filter_graph)
+            self.assertIn("min(ih-oh,max(0,trunc(ih*0.0)))", filter_graph)
 
     def test_facecam_coordinates_must_fit_inside_source_frame(self) -> None:
         with self.assertRaises(argparse.ArgumentTypeError):

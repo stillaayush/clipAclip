@@ -292,71 +292,30 @@ function formatTime(seconds: number): string {
   return `${minutes}:${remainder.toString().padStart(2, "0")}`;
 }
 
-function ClipCard({ clip, jobId, token, index }: {
+function ClipCard({ clip, jobId, index }: {
   clip: Clip;
   jobId: string;
-  token: string;
   index: number;
 }) {
-  const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [loadError, setLoadError] = useState("");
   const filename = clip.file.split(/[\\/]/).pop() || `clip-${index + 1}.mp4`;
   const mediaEndpoint = `/api/jobs/${encodeURIComponent(jobId)}/clips/${encodeURIComponent(filename)}`;
 
-  useEffect(() => {
-    const controller = new AbortController();
-    let objectUrl: string | null = null;
-    setLoadError("");
-
-    fetch(mediaEndpoint, {
-      headers: { "X-Access-Token": token },
-      signal: controller.signal,
-    })
-      .then(async (response) => {
-        if (!response.ok) {
-          throw new Error(await responseError(response));
-        }
-        return response.blob();
-      })
-      .then((blob) => {
-        objectUrl = URL.createObjectURL(blob);
-        setVideoUrl(objectUrl);
-      })
-      .catch((error: unknown) => {
-        if (!controller.signal.aborted) {
-          setLoadError(error instanceof Error ? error.message : "Could not load preview.");
-        }
-      });
-
-    return () => {
-      controller.abort();
-      if (objectUrl) {
-        URL.revokeObjectURL(objectUrl);
-      }
-    };
-  }, [mediaEndpoint, token]);
-
-  const download = () => {
-    if (!videoUrl) return;
-    const anchor = document.createElement("a");
-    anchor.href = videoUrl;
-    anchor.download = filename;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-  };
-
   return (
     <article className="overflow-hidden rounded-2xl border border-line bg-[#11141c]">
       <div className="relative aspect-video bg-black">
-        {videoUrl ? (
-          <video className="h-full w-full object-contain" controls preload="metadata" src={videoUrl}>
-            Your browser does not support video playback.
-          </video>
-        ) : (
-          <div className="flex h-full flex-col items-center justify-center gap-2 px-4 text-center text-sm text-slate-400">
-            <span className="h-5 w-5 animate-spin rounded-full border-2 border-slate-700 border-t-[#9af25c]" />
-            {loadError || "Loading secure preview…"}
+        <video
+          className="h-full w-full object-contain"
+          controls
+          onError={() => setLoadError("Could not load clip preview.")}
+          preload="metadata"
+          src={mediaEndpoint}
+        >
+          Your browser does not support video playback.
+        </video>
+        {loadError && (
+          <div className="absolute inset-0 grid place-items-center bg-black/80 px-4 text-center text-sm text-rose-300" role="alert">
+            {loadError}
           </div>
         )}
       </div>
@@ -375,14 +334,13 @@ function ClipCard({ clip, jobId, token, index }: {
         <p className="min-h-10 text-sm leading-5 text-slate-300">
           {clip.transcript || <span className="text-slate-500">No transcript detected</span>}
         </p>
-        <button
-          className="w-full rounded-xl bg-[#9af25c] px-4 py-2.5 text-sm font-bold text-[#11180d] transition hover:bg-[#b2ff7e] disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400"
-          disabled={!videoUrl}
-          onClick={download}
-          type="button"
+        <a
+          className="block w-full rounded-xl bg-[#9af25c] px-4 py-2.5 text-center text-sm font-bold text-[#11180d] transition hover:bg-[#b2ff7e]"
+          download={filename}
+          href={mediaEndpoint}
         >
           Download MP4
-        </button>
+        </a>
       </div>
     </article>
   );
@@ -417,6 +375,7 @@ export default function Home() {
   const [accessCode, setAccessCode] = useState("");
   const [authError, setAuthError] = useState("");
   const [authLoading, setAuthLoading] = useState(false);
+  const [logoutError, setLogoutError] = useState("");
   const [sourceTab, setSourceTab] = useState<SourceTab>("upload");
   const [file, setFile] = useState<File | null>(null);
   const [shape, setShape] = useState<Shape>("vertical");
@@ -447,6 +406,12 @@ export default function Home() {
         const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
           headers: { "X-Access-Token": token },
         });
+        if (response.status === 401) {
+          window.localStorage.removeItem("clipaclip-token");
+          setToken("");
+          setJobId("");
+          return;
+        }
         if (!response.ok) {
           throw new Error(await responseError(response));
         }
@@ -519,7 +484,20 @@ export default function Home() {
     }
   };
 
-  const logout = () => {
+  const logout = async () => {
+    setLogoutError("");
+    try {
+      const response = await fetch("/api/auth/logout", {
+        method: "POST",
+        headers: { "X-Access-Token": token },
+      });
+      if (!response.ok) {
+        throw new Error(await responseError(response));
+      }
+    } catch (error) {
+      setLogoutError(error instanceof Error ? error.message : "Could not lock the studio.");
+      return;
+    }
     window.localStorage.removeItem("clipaclip-token");
     setToken("");
     setJob(null);
@@ -658,6 +636,7 @@ export default function Home() {
             </button>
           </div>
         </header>
+        {logoutError && <p className="mt-3 text-right text-sm text-rose-300" role="alert">{logoutError}</p>}
 
         <section className="mb-8 mt-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
           <div>
@@ -795,7 +774,7 @@ export default function Home() {
             {job?.status === "DONE" && (
               job.clips.length > 0 ? (
                 <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-                  {job.clips.map((clip, index) => <ClipCard clip={clip} index={index} jobId={job.jobId} key={`${clip.file}-${index}`} token={token} />)}
+                  {job.clips.map((clip, index) => <ClipCard clip={clip} index={index} jobId={job.jobId} key={`${clip.file}-${index}`} />)}
                 </div>
               ) : (
                 <div className="rounded-2xl border border-line bg-[#11141c] p-6 text-sm text-slate-400">Processing completed, but no highlight moments were detected. Try a longer recording or a different clip length.</div>

@@ -65,6 +65,16 @@ Open `http://localhost:3000`. The default access code is `CLIP2026`; set
 `CLIPACLIP_ACCESS_CODE` in the API environment to change it. Uploaded files and
 rendered clips are stored under the Git-ignored `uploads/` directory.
 
+To expose the Creator Studio through a Cloudflare Quick Tunnel, start this in
+another terminal:
+
+```powershell
+cloudflared tunnel --url http://localhost:3000
+```
+
+Open the public URL printed by `cloudflared`; the Next.js server continues to
+proxy `/api` requests to the local API.
+
 ## Run the worker
 
 Requirements: Python 3.10+, FFmpeg available on `PATH`, and enough disk space

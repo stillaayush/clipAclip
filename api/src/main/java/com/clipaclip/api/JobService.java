@@ -3,11 +3,14 @@ package com.clipaclip.api;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.CodeSource;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -131,9 +134,9 @@ public class JobService {
             Files.createDirectories(outputDirectory);
             Path python = projectRoot.resolve(
                     System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win")
-                            ? ".venv/Scripts/python.exe"
-                            : ".venv/bin/python");
-            Path pipeline = projectRoot.resolve("worker/pipeline.py");
+                            ? Path.of(".venv", "Scripts", "python.exe")
+                            : Path.of(".venv", "bin", "python"));
+            Path pipeline = projectRoot.resolve(Path.of("worker", "pipeline.py"));
             if (!Files.isRegularFile(python)) {
                 throw new IOException("Python environment not found at " + python);
             }
@@ -219,13 +222,24 @@ public class JobService {
     }
 
     private static Path locateProjectRoot() {
-        Path current = Path.of("").toAbsolutePath().normalize();
-        if (Files.isRegularFile(current.resolve("worker/pipeline.py"))) {
-            return current;
+        LinkedHashSet<Path> searchRoots = new LinkedHashSet<>();
+        searchRoots.add(Path.of("").toAbsolutePath().normalize());
+        try {
+            CodeSource codeSource = JobService.class.getProtectionDomain().getCodeSource();
+            if (codeSource != null) {
+                searchRoots.add(Path.of(codeSource.getLocation().toURI())
+                        .toAbsolutePath()
+                        .normalize());
+            }
+        } catch (URISyntaxException exception) {
+            throw new IllegalStateException("Could not locate the API class directory.", exception);
         }
-        Path parent = current.getParent();
-        if (parent != null && Files.isRegularFile(parent.resolve("worker/pipeline.py"))) {
-            return parent;
+        for (Path start : searchRoots) {
+            for (Path candidate = start; candidate != null; candidate = candidate.getParent()) {
+                if (Files.isRegularFile(candidate.resolve(Path.of("worker", "pipeline.py")))) {
+                    return candidate;
+                }
+            }
         }
         throw new IllegalStateException(
                 "Could not locate repository root containing worker/pipeline.py.");

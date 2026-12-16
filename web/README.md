@@ -19,4 +19,8 @@ npm run dev
 Open `http://localhost:3000`. Browser API requests use relative `/api` paths, which
 Next.js rewrites to the local API at `http://localhost:8080`. To make the app public,
 expose the Next.js server through a tunnel; the API remains on the same machine at
-port 8080.
+port 8080. For a Cloudflare Quick Tunnel, run this in another terminal:
+
+```powershell
+cloudflared tunnel --url http://localhost:3000
+```

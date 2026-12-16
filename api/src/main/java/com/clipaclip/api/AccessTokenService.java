@@ -33,4 +33,10 @@ public class AccessTokenService {
     public boolean isValid(String token) {
         return token != null && validTokens.contains(token);
     }
+
+    public void revokeToken(String token) {
+        if (token != null) {
+            validTokens.remove(token);
+        }
+    }
 }

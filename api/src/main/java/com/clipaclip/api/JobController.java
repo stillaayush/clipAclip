@@ -11,6 +11,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -18,7 +19,6 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartFile;
-import org.springframework.web.bind.annotation.ExceptionHandler;
 
 @RestController
 public class JobController {
@@ -51,10 +51,11 @@ public class JobController {
         Path clipPath = jobService.getClipPath(jobId, filename);
         Resource resource = new FileSystemResource(clipPath);
         return ResponseEntity.ok()
-                .contentType(MediaType.valueOf("video/mp4"))
+                .contentType(MediaType.parseMediaType("video/mp4"))
+                .header(HttpHeaders.ACCEPT_RANGES, "bytes")
                 .header(
                         HttpHeaders.CONTENT_DISPOSITION,
-                        ContentDisposition.attachment()
+                        ContentDisposition.inline()
                                 .filename(clipPath.getFileName().toString())
                                 .build()
                                 .toString())
@@ -63,13 +64,15 @@ public class JobController {
 
     @ExceptionHandler(IllegalArgumentException.class)
     public ResponseEntity<Map<String, String>> badRequest(IllegalArgumentException exception) {
-        return ResponseEntity.badRequest().body(Map.of("error", exception.getMessage()));
+        return ResponseEntity.badRequest().body(Map.of(
+                "error", exception.getMessage() == null ? "Invalid request." : exception.getMessage()));
     }
 
     @ExceptionHandler(NoSuchElementException.class)
     public ResponseEntity<Map<String, String>> notFound(NoSuchElementException exception) {
         return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                .body(Map.of("error", exception.getMessage()));
+                .body(Map.of(
+                        "error", exception.getMessage() == null ? "Resource not found." : exception.getMessage()));
     }
 
     @ExceptionHandler(MaxUploadSizeExceededException.class)
