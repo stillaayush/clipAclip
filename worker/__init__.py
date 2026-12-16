@@ -1,1 +1,1 @@
-"""AceReel's local video-processing worker."""
+"""clipAclip's local video-processing worker."""

@@ -1,6 +1,6 @@
-# AceReel (stream-to-shorts)
+# clipAclip
 
-AceReel turns long gaming recordings into short, reviewable clips so creators
+clipAclip turns long gaming recordings into short, reviewable clips so creators
 can quickly find and publish their best moments.
 
 ## MVP scope

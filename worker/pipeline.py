@@ -1,4 +1,4 @@
-"""Command-line entry point for the AceReel local video worker."""
+"""Command-line entry point for the clipAclip local video worker."""
 
 from __future__ import annotations
 
