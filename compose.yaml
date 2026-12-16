@@ -1,0 +1,40 @@
+services:
+  api:
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      CLIPACLIP_ACCESS_CODE: ${CLIPACLIP_ACCESS_CODE:-CLIP2026}
+      CLIPACLIP_JOB_RETENTION_HOURS: ${CLIPACLIP_JOB_RETENTION_HOURS:-24}
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - clipaclip-uploads:/app/uploads
+      - clipaclip-models:/home/clipaclip/.cache
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8080/api/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+  web:
+    restart: unless-stopped
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    environment:
+      API_BASE_URL: http://api:8080
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+
+volumes:
+  clipaclip-uploads:
+  clipaclip-models:

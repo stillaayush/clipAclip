@@ -1,0 +1,14 @@
+.git
+.venv
+uploads
+output
+samples
+data
+api/target
+web/node_modules
+web/.next
+web/*.tsbuildinfo
+**/__pycache__
+*.mp4
+*.mkv
+*.wav

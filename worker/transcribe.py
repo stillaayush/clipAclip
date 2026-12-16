@@ -21,6 +21,15 @@ REACTION_PHRASES = {
 
 
 @dataclass(frozen=True)
+class TranscriptWord:
+    """A single recognized word with its time bounds."""
+
+    start: float
+    end: float
+    text: str
+
+
+@dataclass(frozen=True)
 class TranscriptSegment:
     """A timestamped speech segment and its reaction-word score."""
 
@@ -28,6 +37,7 @@ class TranscriptSegment:
     end: float
     text: str
     reaction_score: float
+    words: tuple[TranscriptWord, ...] = ()
 
 
 def score_reaction(text: str) -> float:
@@ -41,7 +51,11 @@ def score_reaction(text: str) -> float:
     return min(1.0, score)
 
 
-def transcribe_audio(audio_path: Path, model_size: str = "base") -> list[TranscriptSegment]:
+def transcribe_audio(
+    audio_path: Path,
+    model_size: str = "base",
+    initial_prompt: str | None = None,
+) -> list[TranscriptSegment]:
     """Run faster-whisper on CPU using int8 to keep the default laptop-friendly."""
     try:
         from faster_whisper import WhisperModel
@@ -56,6 +70,8 @@ def transcribe_audio(audio_path: Path, model_size: str = "base") -> list[Transcr
         language=None,
         beam_size=5,
         vad_filter=True,
+        word_timestamps=True,
+        initial_prompt=initial_prompt,
     )
     return [
         TranscriptSegment(
@@ -63,6 +79,11 @@ def transcribe_audio(audio_path: Path, model_size: str = "base") -> list[Transcr
             end=float(segment.end),
             text=segment.text.strip(),
             reaction_score=score_reaction(segment.text),
+            words=tuple(
+                TranscriptWord(float(word.start), float(word.end), word.word)
+                for word in (segment.words or ())
+                if word.start is not None and word.end is not None
+            ),
         )
         for segment in raw_segments
     ]

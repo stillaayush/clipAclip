@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ChangeEvent, DragEvent, FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
+import type { ChangeEvent, DragEvent, FormEvent, PointerEvent as ReactPointerEvent } from "react";
 
 type Clip = {
   file: string;
@@ -19,6 +19,7 @@ type Job = {
 };
 
 type Shape = "vertical" | "square" | "horizontal";
+type AudioPreset = "Off" | "Voice Boost" | "Balanced Broadcast" | "Bass Punch";
 type SourceTab = "upload" | "link";
 type FacecamRect = { x: number; y: number; w: number; h: number };
 type PreviewFrame = { left: number; top: number; width: number; height: number };
@@ -49,6 +50,8 @@ function FacecamBoxSettings({
   onEnabledChange,
   rect,
   onRectChange,
+  autoFacecam,
+  onAutoFacecamChange,
   shape,
 }: {
   file: File | null;
@@ -56,6 +59,8 @@ function FacecamBoxSettings({
   onEnabledChange: (enabled: boolean) => void;
   rect: FacecamRect;
   onRectChange: (rect: FacecamRect) => void;
+  autoFacecam: boolean;
+  onAutoFacecamChange: (enabled: boolean) => void;
   shape: Shape;
 }) {
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
@@ -195,9 +200,23 @@ function FacecamBoxSettings({
           type="checkbox"
         />
       </label>
+      <label className="mt-2 flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line bg-[#11141c] p-3 text-xs text-slate-200">
+        <span>Auto-detect facecam location</span>
+        <input
+          checked={autoFacecam}
+          className="h-4 w-4 accent-[#9af25c]"
+          disabled={shape !== "vertical"}
+          onChange={(event) => onAutoFacecamChange(event.target.checked)}
+          type="checkbox"
+        />
+      </label>
       {shape !== "vertical" && <p className="mt-2 text-xs text-slate-500">Choose vertical output to use the facecam layout.</p>}
       {enabled && shape === "vertical" && (
         <div className="mt-4 space-y-3">
+          {autoFacecam ? (
+            <p className="text-xs leading-5 text-slate-500">We sample a few frames for a face near the video corners. If none is found, the standard vertical crop is used. Turn off auto-detection to choose a preset or draw a manual box.</p>
+          ) : (
+            <>
           <div className="grid grid-cols-2 gap-2">
             {FACECAM_PRESETS.map((item) => (
               <button
@@ -270,6 +289,8 @@ function FacecamBoxSettings({
           <p className="text-[11px] leading-5 text-slate-500">
             Drag on the preview to draw a box, move it by dragging, or resize it with a corner handle.
           </p>
+            </>
+          )}
         </div>
       )}
     </section>
@@ -292,14 +313,50 @@ function formatTime(seconds: number): string {
   return `${minutes}:${remainder.toString().padStart(2, "0")}`;
 }
 
-function ClipCard({ clip, jobId, index }: {
+function ClipCard({ clip, jobId, index, token, onClipUpdated }: {
   clip: Clip;
   jobId: string;
   index: number;
+  token: string;
+  onClipUpdated: (clip: Clip) => void;
 }) {
   const [loadError, setLoadError] = useState("");
+  const [editing, setEditing] = useState(false);
+  const [start, setStart] = useState(String(clip.start_seconds));
+  const [end, setEnd] = useState(String(clip.end_seconds));
+  const [transcript, setTranscript] = useState(clip.transcript);
+  const [saving, setSaving] = useState(false);
+  const [editError, setEditError] = useState("");
   const filename = clip.file.split(/[\\/]/).pop() || `clip-${index + 1}.mp4`;
   const mediaEndpoint = `/api/jobs/${encodeURIComponent(jobId)}/clips/${encodeURIComponent(filename)}`;
+
+  const rerender = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setSaving(true);
+    setEditError("");
+    try {
+      const response = await fetch(
+        `/api/jobs/${encodeURIComponent(jobId)}/clips/${index}/rerender`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Access-Token": token },
+          body: JSON.stringify({
+            startSeconds: Number(start),
+            endSeconds: Number(end),
+            transcript,
+          }),
+        },
+      );
+      if (!response.ok) throw new Error(await responseError(response));
+      const updated = await response.json() as Clip;
+      onClipUpdated(updated);
+      setEditing(false);
+    } catch (error) {
+      setEditError(error instanceof Error ? error.message : "Could not re-render this clip.");
+    } finally {
+      setSaving(false);
+    }
+  };
 
   return (
     <article className="overflow-hidden rounded-2xl border border-line bg-[#11141c]">
@@ -341,31 +398,69 @@ function ClipCard({ clip, jobId, index }: {
         >
           Download MP4
         </a>
+        <button
+          className="w-full rounded-xl border border-line px-4 py-2.5 text-sm font-semibold text-slate-200 transition hover:border-slate-500 hover:text-white"
+          onClick={() => {
+            setStart(String(clip.start_seconds));
+            setEnd(String(clip.end_seconds));
+            setTranscript(clip.transcript);
+            setEditError("");
+            setEditing(!editing);
+          }}
+          type="button"
+        >
+          {editing ? "Close Quick Edit" : "Quick Edit"}
+        </button>
+        {editing && (
+          <form className="space-y-3 rounded-xl border border-line bg-[#0b0d12] p-3" onSubmit={rerender}>
+            <p className="text-xs font-semibold text-slate-200">Trim bounds (seconds)</p>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="text-[11px] text-slate-400">
+                Start
+                <input
+                  className="mt-1 w-full rounded-lg border border-line bg-[#11141c] px-2 py-2 text-xs text-white"
+                  min="0"
+                  onChange={(event) => setStart(event.target.value)}
+                  required
+                  step="0.1"
+                  type="number"
+                  value={start}
+                />
+              </label>
+              <label className="text-[11px] text-slate-400">
+                End
+                <input
+                  className="mt-1 w-full rounded-lg border border-line bg-[#11141c] px-2 py-2 text-xs text-white"
+                  min="0.1"
+                  onChange={(event) => setEnd(event.target.value)}
+                  required
+                  step="0.1"
+                  type="number"
+                  value={end}
+                />
+              </label>
+            </div>
+            <label className="block text-[11px] text-slate-400">
+              Caption text
+              <textarea
+                className="mt-1 min-h-20 w-full resize-y rounded-lg border border-line bg-[#11141c] px-2 py-2 text-xs text-white"
+                maxLength={5000}
+                onChange={(event) => setTranscript(event.target.value)}
+                value={transcript}
+              />
+            </label>
+            {editError && <p className="text-xs text-rose-300" role="alert">{editError}</p>}
+            <button
+              className="w-full rounded-lg bg-[#9af25c] px-3 py-2 text-xs font-bold text-[#11180d] disabled:cursor-wait disabled:opacity-60"
+              disabled={saving}
+              type="submit"
+            >
+              {saving ? "Re-rendering…" : "Re-render clip"}
+            </button>
+          </form>
+        )}
       </div>
     </article>
-  );
-}
-
-function ComingSoon({ title, description, children }: {
-  title: string;
-  description: string;
-  children: ReactNode;
-}) {
-  return (
-    <section className="rounded-2xl border border-line bg-[#0e1118] p-4 opacity-75">
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <h3 className="text-sm font-semibold text-slate-200">{title}</h3>
-          <p className="mt-1 text-xs leading-5 text-slate-500">{description}</p>
-        </div>
-        <span className="shrink-0 rounded-full border border-slate-700 px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
-          Milestone 2
-        </span>
-      </div>
-      <div className="pointer-events-none mt-4 select-none" aria-disabled="true">
-        {children}
-      </div>
-    </section>
   );
 }
 
@@ -380,7 +475,18 @@ export default function Home() {
   const [file, setFile] = useState<File | null>(null);
   const [shape, setShape] = useState<Shape>("vertical");
   const [facecamEnabled, setFacecamEnabled] = useState(false);
+  const [autoFacecam, setAutoFacecam] = useState(false);
   const [facecamRect, setFacecamRect] = useState<FacecamRect>(INITIAL_FACECAM_RECT);
+  const [captionsEnabled, setCaptionsEnabled] = useState(false);
+  const [captionSize, setCaptionSize] = useState(52);
+  const [captionColor, setCaptionColor] = useState("#FFFFFF");
+  const [captionHighlightColor, setCaptionHighlightColor] = useState("#9AF25C");
+  const [captionFont, setCaptionFont] = useState<File | null>(null);
+  const [audioPreset, setAudioPreset] = useState<AudioPreset>("Off");
+  const [normalizeAudio, setNormalizeAudio] = useState(false);
+  const [manualMode, setManualMode] = useState(false);
+  const [manualTimes, setManualTimes] = useState("");
+  const [ownsFootage, setOwnsFootage] = useState(false);
   const [length, setLength] = useState(30);
   const [top, setTop] = useState(5);
   const [dragging, setDragging] = useState(false);
@@ -390,6 +496,7 @@ export default function Home() {
   const [job, setJob] = useState<Job | null>(null);
   const [pollError, setPollError] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
+  const fontInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setToken(window.localStorage.getItem("clipaclip-token") ?? "");
@@ -443,9 +550,30 @@ export default function Home() {
       setFile(null);
       return;
     }
+    if (candidate.size > 2 * 1024 * 1024 * 1024) {
+      setUploadError("Video uploads must be 2 GB or smaller.");
+      setFile(null);
+      return;
+    }
     setUploadError("");
     setFile(candidate);
   }, []);
+
+  const chooseFont = (candidate: File | undefined) => {
+    if (!candidate) return;
+    if (!/\.(ttf|otf)$/i.test(candidate.name)) {
+      setUploadError("Custom fonts must use a .ttf or .otf extension.");
+      setCaptionFont(null);
+      return;
+    }
+    if (candidate.size > 10 * 1024 * 1024) {
+      setUploadError("Custom font files must be 10 MB or smaller.");
+      setCaptionFont(null);
+      return;
+    }
+    setUploadError("");
+    setCaptionFont(candidate);
+  };
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     chooseFile(event.target.files?.[0]);
@@ -468,7 +596,7 @@ export default function Home() {
         body: JSON.stringify({ code: accessCode }),
       });
       if (!response.ok) {
-        throw new Error("That access code isn’t valid. Check it and try again.");
+        throw new Error(await responseError(response));
       }
       const result = await response.json() as { valid: boolean; token: string };
       if (!result.valid || !result.token) {
@@ -507,6 +635,14 @@ export default function Home() {
   const submitUpload = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!file || !token) return;
+    if (!ownsFootage) {
+      setUploadError("Confirm that you own or have permission to process this footage.");
+      return;
+    }
+    if (manualMode && !manualTimes.trim()) {
+      setUploadError("Enter at least one manual start and duration before processing.");
+      return;
+    }
     setUploading(true);
     setUploadError("");
     setPollError("");
@@ -519,13 +655,24 @@ export default function Home() {
     formData.append("length", String(length));
     formData.append("top", String(top));
     if (facecamEnabled && shape === "vertical") {
-      formData.append(
-        "facecam",
-        [facecamRect.x, facecamRect.y, facecamRect.w, facecamRect.h]
-          .map((coordinate) => coordinate.toFixed(5))
-          .join(","),
-      );
+      formData.append("autoFacecam", String(autoFacecam));
+      if (!autoFacecam) {
+        formData.append(
+          "facecam",
+          [facecamRect.x, facecamRect.y, facecamRect.w, facecamRect.h]
+            .map((coordinate) => coordinate.toFixed(5))
+            .join(","),
+        );
+      }
     }
+    formData.append("captions", String(captionsEnabled));
+    formData.append("captionSize", String(captionSize));
+    formData.append("captionColor", captionColor);
+    formData.append("captionHighlightColor", captionHighlightColor);
+    if (captionFont) formData.append("captionFont", captionFont);
+    formData.append("audioPreset", audioPreset);
+    formData.append("normalizeAudio", String(normalizeAudio));
+    if (manualMode) formData.append("manualTimes", manualTimes);
 
     try {
       const response = await fetch("/api/jobs", {
@@ -588,12 +735,15 @@ export default function Home() {
                 </button>
               </form>
             </div>
-            <p className="text-xs text-slate-600">Private creator preview · clipAclip</p>
+            <div className="flex items-center justify-between gap-3 text-xs text-slate-600">
+              <span>Private creator preview · clipAclip</span>
+              <span className="flex gap-3"><a className="hover:text-slate-300" href="/terms">Terms</a><a className="hover:text-slate-300" href="/privacy">Privacy</a></span>
+            </div>
           </section>
           <aside className="relative hidden min-h-[560px] overflow-hidden border-l border-line bg-[#151a20] p-10 md:flex md:flex-col md:justify-between">
             <div className="absolute -right-20 -top-20 h-80 w-80 rounded-full bg-[#9af25c]/10 blur-3xl" />
             <div className="relative flex justify-end">
-              <span className="rounded-full border border-white/10 bg-black/20 px-3 py-1.5 text-xs text-slate-300">MILESTONE 1</span>
+              <span className="rounded-full border border-white/10 bg-black/20 px-3 py-1.5 text-xs text-slate-300">CREATOR STUDIO</span>
             </div>
             <div className="relative space-y-4">
               <div className="rounded-2xl border border-white/10 bg-black/25 p-5 backdrop-blur">
@@ -644,7 +794,7 @@ export default function Home() {
             <h1 className="mt-2 text-3xl font-semibold tracking-tight text-white sm:text-4xl">Create a clip session</h1>
             <p className="mt-2 max-w-xl text-sm leading-6 text-slate-400">Upload a recording, tune your output, and let clipAclip surface the moments worth sharing.</p>
           </div>
-          <span className="w-fit rounded-full border border-line bg-[#11141c] px-3 py-1.5 text-xs text-slate-400">MILESTONE 1 · LOCAL PROCESSING</span>
+          <span className="w-fit rounded-full border border-line bg-[#11141c] px-3 py-1.5 text-xs text-slate-400">MILESTONE 2 · LOCAL PROCESSING</span>
         </section>
 
         <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1.35fr)_minmax(320px,0.65fr)]">
@@ -661,6 +811,13 @@ export default function Home() {
             {sourceTab === "upload" ? (
               <form className="mt-5" onSubmit={submitUpload}>
                 <input accept=".mp4,.mkv,video/mp4,video/x-matroska" className="sr-only" onChange={handleFileChange} ref={fileInput} type="file" />
+                <input
+                  accept=".ttf,.otf,font/ttf,font/otf"
+                  className="sr-only"
+                  onChange={(event) => chooseFont(event.target.files?.[0])}
+                  ref={fontInput}
+                  type="file"
+                />
                 <div
                   className="drop-target flex min-h-64 cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed border-slate-700 bg-[#0c0f15] px-5 py-8 text-center"
                   data-dragging={dragging}
@@ -679,6 +836,20 @@ export default function Home() {
                   <span className="mt-4 rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-slate-300">MP4 or MKV · up to 2 GB</span>
                 </div>
                 {uploadError && <p className="mt-3 text-sm text-rose-300" role="alert">{uploadError}</p>}
+                <label className="mt-4 flex items-start gap-3 text-xs leading-5 text-slate-400">
+                  <input
+                    checked={ownsFootage}
+                    className="mt-1 h-4 w-4 shrink-0 accent-[#9af25c]"
+                    onChange={(event) => setOwnsFootage(event.target.checked)}
+                    required
+                    type="checkbox"
+                  />
+                  <span>
+                    I own this footage or have permission to process it. See our{" "}
+                    <a className="text-[#b8ff84] underline" href="/terms">Terms</a> and{" "}
+                    <a className="text-[#b8ff84] underline" href="/privacy">Privacy Policy</a>.
+                  </span>
+                </label>
                 <div className="mt-5 flex flex-col justify-between gap-3 border-t border-line pt-5 sm:flex-row sm:items-center">
                   <p className="text-xs leading-5 text-slate-500">Your upload stays on this local machine while the worker finds highlights.</p>
                   <button className="shrink-0 rounded-xl bg-[#9af25c] px-5 py-3 text-sm font-bold text-[#11180d] transition hover:bg-[#b2ff7e] disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400" disabled={!file || uploading} type="submit">
@@ -708,7 +879,7 @@ export default function Home() {
                   ["square", "1:1", "Square"],
                   ["horizontal", "16:9", "Horizontal"],
                 ] as const).map(([value, ratio, label]) => (
-                  <button className={`rounded-xl border px-2 py-3 text-center transition ${shape === value ? "border-[#9af25c]/60 bg-[#9af25c]/10 text-white" : "border-line bg-[#0b0d12] text-slate-400 hover:border-slate-600"}`} key={value} onClick={() => { setShape(value); if (value !== "vertical") setFacecamEnabled(false); }} type="button">
+                  <button className={`rounded-xl border px-2 py-3 text-center transition ${shape === value ? "border-[#9af25c]/60 bg-[#9af25c]/10 text-white" : "border-line bg-[#0b0d12] text-slate-400 hover:border-slate-600"}`} key={value} onClick={() => { setShape(value); if (value !== "vertical") { setFacecamEnabled(false); setAutoFacecam(false); } }} type="button">
                     <span className="block text-xs font-bold">{ratio}</span><span className="mt-1 block text-[10px]">{label}</span>
                   </button>
                 ))}
@@ -730,29 +901,128 @@ export default function Home() {
               <input className="range-slider w-full cursor-pointer" id="max-clips" max="10" min="1" onChange={(event) => setTop(Number(event.target.value))} type="range" value={top} />
               <div className="mt-1 flex justify-between text-[10px] text-slate-600"><span>1 clip</span><span>10 clips</span></div>
             </div>
+            <section className="rounded-2xl border border-line bg-[#0e1118] p-4">
+              <label className="flex cursor-pointer items-center justify-between gap-3 text-sm font-semibold text-slate-200">
+                Manual timestamp mode
+                <input
+                  checked={manualMode}
+                  className="h-4 w-4 accent-[#9af25c]"
+                  onChange={(event) => setManualMode(event.target.checked)}
+                  type="checkbox"
+                />
+              </label>
+              <p className="mt-1 text-xs leading-5 text-slate-500">Skip highlight detection and cut the exact moments you specify.</p>
+              {manualMode && (
+                <label className="mt-3 block text-xs text-slate-400">
+                  One start and duration per line (mm:ss 30)
+                  <textarea
+                    className="mt-1 min-h-24 w-full resize-y rounded-lg border border-line bg-[#0b0d12] px-3 py-2 font-mono text-xs text-white"
+                    onChange={(event) => setManualTimes(event.target.value)}
+                    placeholder={"00:42 20\n04:15 30"}
+                    value={manualTimes}
+                  />
+                </label>
+              )}
+            </section>
             <div className="space-y-3 border-t border-line pt-4">
               <FacecamBoxSettings
                 enabled={facecamEnabled}
                 file={file}
-                onEnabledChange={setFacecamEnabled}
+                autoFacecam={autoFacecam}
+                onAutoFacecamChange={(enabled) => {
+                  setAutoFacecam(enabled);
+                  if (enabled) setFacecamEnabled(true);
+                }}
+                onEnabledChange={(enabled) => {
+                  setFacecamEnabled(enabled);
+                  if (!enabled) setAutoFacecam(false);
+                }}
                 onRectChange={setFacecamRect}
                 rect={facecamRect}
                 shape={shape}
               />
-              <ComingSoon description="Burn in captions with your own style." title="Auto-captions">
-                <div className="grid grid-cols-2 gap-2">
-                  <input aria-label="Caption font size" className="w-full rounded-lg border border-line bg-[#0b0d12] px-2 py-2 text-xs text-slate-500" disabled placeholder="Font size" />
-                  <input aria-label="Caption color" className="w-full rounded-lg border border-line bg-[#0b0d12] px-2 py-2 text-xs text-slate-500" disabled placeholder="Color" />
-                  <button className="col-span-2 rounded-lg border border-line px-2 py-2 text-xs text-slate-500" disabled type="button">Upload local .ttf / .otf font</button>
+              <section className="rounded-2xl border border-line bg-[#0e1118] p-4">
+                <label className="flex cursor-pointer items-center justify-between gap-3 text-sm font-semibold text-slate-200">
+                  Auto-captions
+                  <input
+                    checked={captionsEnabled}
+                    className="h-4 w-4 accent-[#9af25c]"
+                    onChange={(event) => setCaptionsEnabled(event.target.checked)}
+                    type="checkbox"
+                  />
+                </label>
+                <p className="mt-1 text-xs leading-5 text-slate-500">Burn in bold, word-highlighted captions for mobile viewing.</p>
+                <div className={`mt-3 space-y-3 ${captionsEnabled ? "" : "opacity-50"}`}>
+                  <label className="block text-xs text-slate-400">
+                    Font size · {captionSize}px
+                    <input
+                      className="range-slider mt-2 w-full"
+                      disabled={!captionsEnabled}
+                      max="90"
+                      min="24"
+                      onChange={(event) => setCaptionSize(Number(event.target.value))}
+                      type="range"
+                      value={captionSize}
+                    />
+                  </label>
+                  <div className="grid grid-cols-2 gap-3">
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                      Primary text
+                      <input
+                        aria-label="Primary caption color"
+                        className="h-8 w-10 cursor-pointer rounded border-0 bg-transparent p-0"
+                        disabled={!captionsEnabled}
+                        onChange={(event) => setCaptionColor(event.target.value.toUpperCase())}
+                        type="color"
+                        value={captionColor}
+                      />
+                    </label>
+                    <label className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                      Highlight
+                      <input
+                        aria-label="Caption highlight color"
+                        className="h-8 w-10 cursor-pointer rounded border-0 bg-transparent p-0"
+                        disabled={!captionsEnabled}
+                        onChange={(event) => setCaptionHighlightColor(event.target.value.toUpperCase())}
+                        type="color"
+                        value={captionHighlightColor}
+                      />
+                    </label>
+                  </div>
+                  <button
+                    className="w-full rounded-lg border border-line px-3 py-2 text-left text-xs text-slate-300 disabled:cursor-not-allowed"
+                    disabled={!captionsEnabled}
+                    onClick={() => fontInput.current?.click()}
+                    type="button"
+                  >
+                    {captionFont ? `Font: ${captionFont.name}` : "Upload local .ttf / .otf font"}
+                  </button>
                 </div>
-              </ComingSoon>
-              <ComingSoon description="Fine-tune levels for a polished final mix." title="Audio equalizer">
-                <div className="flex h-10 items-end justify-center gap-1.5 rounded-xl border border-line bg-[#11141c] px-4 py-2">
-                  {[35, 65, 45, 80, 52, 92, 40, 70, 50, 83, 35, 62].map((height, index) => (
-                    <span className="equalizer-bar w-1 rounded-full bg-slate-600" key={index} style={{ height: `${height}%` }} />
+              </section>
+              <section className="rounded-2xl border border-line bg-[#0e1118] p-4">
+                <h3 className="text-sm font-semibold text-slate-200">Audio equalizer</h3>
+                <p className="mt-1 text-xs leading-5 text-slate-500">Choose a clean creator mix for your export.</p>
+                <label className="mt-3 block text-xs text-slate-400" htmlFor="audio-preset">Creator preset</label>
+                <select
+                  className="mt-1 w-full rounded-lg border border-line bg-[#0b0d12] px-3 py-2 text-xs text-white"
+                  id="audio-preset"
+                  onChange={(event) => setAudioPreset(event.target.value as AudioPreset)}
+                  value={audioPreset}
+                >
+                  {(["Off", "Voice Boost", "Balanced Broadcast", "Bass Punch"] as const).map((preset) => (
+                    <option key={preset} value={preset}>{preset}</option>
                   ))}
-                </div>
-              </ComingSoon>
+                </select>
+                <label className="mt-3 flex cursor-pointer items-center justify-between gap-3 text-xs text-slate-300">
+                  Loudness normalization
+                  <input
+                    checked={normalizeAudio}
+                    className="h-4 w-4 accent-[#9af25c]"
+                    onChange={(event) => setNormalizeAudio(event.target.checked)}
+                    type="checkbox"
+                  />
+                </label>
+              </section>
             </div>
           </aside>
         </div>
@@ -774,7 +1044,20 @@ export default function Home() {
             {job?.status === "DONE" && (
               job.clips.length > 0 ? (
                 <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-                  {job.clips.map((clip, index) => <ClipCard clip={clip} index={index} jobId={job.jobId} key={`${clip.file}-${index}`} />)}
+                  {job.clips.map((clip, index) => (
+                    <ClipCard
+                      clip={clip}
+                      index={index}
+                      jobId={job.jobId}
+                      key={`${clip.file}-${index}`}
+                      onClipUpdated={(updatedClip) => {
+                        setJob((current) => current
+                          ? { ...current, clips: current.clips.map((item, clipIndex) => clipIndex === index ? updatedClip : item) }
+                          : current);
+                      }}
+                      token={token}
+                    />
+                  ))}
                 </div>
               ) : (
                 <div className="rounded-2xl border border-line bg-[#11141c] p-6 text-sm text-slate-400">Processing completed, but no highlight moments were detected. Try a longer recording or a different clip length.</div>
@@ -783,7 +1066,10 @@ export default function Home() {
           </section>
         )}
 
-        <footer className="mt-12 border-t border-line py-5 text-center text-xs text-slate-600">clipAclip Creator Studio · Your recordings stay on your machine</footer>
+        <footer className="mt-12 flex flex-col items-center justify-between gap-3 border-t border-line py-5 text-xs text-slate-600 sm:flex-row">
+          <span>clipAclip Creator Studio · Your recordings stay on your machine</span>
+          <span className="flex gap-4"><a className="hover:text-slate-300" href="/terms">Terms</a><a className="hover:text-slate-300" href="/privacy">Privacy Policy</a></span>
+        </footer>
       </div>
     </main>
   );

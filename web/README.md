@@ -24,3 +24,9 @@ port 8080. For a Cloudflare Quick Tunnel, run this in another terminal:
 ```powershell
 cloudflared tunnel --url http://localhost:3000
 ```
+
+The studio includes caption, facecam, audio, and manual-timestamp settings;
+completed clips can be trimmed and re-rendered from their Quick Edit drawer.
+Use `/terms` and `/privacy` for the local-release policies. The optional
+Docker Compose setup configures the API rewrite with `API_BASE_URL` and does
+not affect this local development workflow.

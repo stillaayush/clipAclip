@@ -3,15 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
-from worker.cut_clips import cut, format_timestamp, parse_facecam, parse_timestamp, read_times_file
+from worker.cut_clips import (
+    _audio_filter,
+    _subtitles_filter,
+    cut,
+    format_timestamp,
+    parse_facecam,
+    parse_timestamp,
+    read_times_file,
+    write_ass_subtitles,
+)
 from worker.rank_and_merge import rank_and_merge
-from worker.transcribe import score_reaction
+from worker.transcribe import score_reaction, transcribe_audio
 
 
 class TimestampTests(unittest.TestCase):
@@ -34,6 +44,31 @@ class ReactionScoringTests(unittest.TestCase):
     def test_scores_english_and_hinglish_reactions(self) -> None:
         self.assertEqual(score_reaction("NO WAY! clutch, bhai"), 1.0)
         self.assertEqual(score_reaction("just a normal sentence"), 0.0)
+
+
+class WordTimestampTests(unittest.TestCase):
+    def test_transcription_requests_word_timestamps_and_returns_words(self) -> None:
+        module = ModuleType("faster_whisper")
+        observed: dict[str, object] = {}
+
+        class FakeWhisperModel:
+            def __init__(self, model_size: str, device: str, compute_type: str) -> None:
+                observed["model_size"] = model_size
+
+            def transcribe(self, audio_path: str, **options: object) -> tuple[list[object], None]:
+                observed.update(options)
+                word = SimpleNamespace(start=1.2, end=1.7, word=" clutch")
+                segment = SimpleNamespace(start=1.0, end=2.0, text="clutch", words=[word])
+                return [segment], None
+
+        module.WhisperModel = FakeWhisperModel
+        with patch.dict(sys.modules, {"faster_whisper": module}):
+            segments = transcribe_audio(Path("audio.wav"), initial_prompt="Hinglish gaming")
+
+        self.assertTrue(observed["word_timestamps"])
+        self.assertEqual(observed["initial_prompt"], "Hinglish gaming")
+        self.assertEqual(segments[0].words[0].start, 1.2)
+        self.assertEqual(segments[0].words[0].text, " clutch")
 
 
 class RankingTests(unittest.TestCase):
@@ -104,7 +139,14 @@ class ClipCutTests(unittest.TestCase):
             output = root / "clip.mp4"
 
             with patch("worker.cut_clips.subprocess.run") as run:
-                cut(video, "00:00", 15, output, facecam=(0.1, 0.2, 0.3, 0.4))
+                cut(
+                    video,
+                    "00:00",
+                    15,
+                    output,
+                    facecam=(0.1, 0.2, 0.3, 0.4),
+                    caption_text="captions",
+                )
 
             command = run.call_args.args[0]
             filter_graph = command[command.index("-filter_complex") + 1]
@@ -115,6 +157,8 @@ class ClipCutTests(unittest.TestCase):
             self.assertIn("scale=1080:640:force_original_aspect_ratio=increase", filter_graph)
             self.assertIn("scale=1080:1280:force_original_aspect_ratio=increase", filter_graph)
             self.assertIn("vstack=inputs=2,setsar=1", filter_graph)
+            self.assertIn(";[v]subtitles=", filter_graph)
+            self.assertIn("[outv]", filter_graph)
             self.assertIn("-map", command)
             self.assertEqual(command[command.index("-pix_fmt") + 1], "yuv420p")
             self.assertEqual(command[command.index("-movflags") + 1], "+faststart")
@@ -139,6 +183,37 @@ class ClipCutTests(unittest.TestCase):
     def test_facecam_coordinates_must_fit_inside_source_frame(self) -> None:
         with self.assertRaises(argparse.ArgumentTypeError):
             parse_facecam("0.8,0.2,0.3,0.4")
+
+    def test_caption_file_has_styled_word_highlighting(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            subtitle_path = Path(temp_dir) / "clip.ass"
+            write_ass_subtitles(
+                subtitle_path,
+                10,
+                12,
+                [(10.2, 10.5, " clutch"), (10.5, 10.9, " now")],
+                "",
+                52,
+                "#FFFFFF",
+                "#9AF25C",
+                "CreatorFont",
+            )
+            contents = subtitle_path.read_text(encoding="utf-8-sig")
+            self.assertIn("Style: Default,CreatorFont,52,&H005CF29A,&H00FFFFFF", contents)
+            self.assertIn(r"{\kf30}clutch", contents)
+            self.assertIn(r"{\kf40}now", contents)
+
+    def test_audio_presets_and_subtitle_paths_build_filter_options(self) -> None:
+        self.assertIn("equalizer=f=3000", _audio_filter("Voice Boost", False) or "")
+        self.assertIn("loudnorm=I=-16", _audio_filter("Off", True) or "")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            subtitle_path = Path(temp_dir) / "captions.ass"
+            font_path = Path(temp_dir) / "creator.ttf"
+            subtitle_option = _subtitles_filter(subtitle_path, font_path)
+            self.assertIn("subtitles=filename=", subtitle_option)
+            self.assertIn("fontsdir=", subtitle_option)
+            if ":" in str(subtitle_path):
+                self.assertIn(r"\:", subtitle_option)
 
 
 if __name__ == "__main__":

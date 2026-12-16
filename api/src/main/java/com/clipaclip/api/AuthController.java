@@ -2,6 +2,8 @@ package com.clipaclip.api;
 
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
+import java.time.Duration;
+import java.util.Map;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseCookie;
@@ -16,15 +18,21 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/auth")
 public class AuthController {
     private final AccessTokenService accessTokenService;
+    private final ApiRateLimiter rateLimiter;
 
-    public AuthController(AccessTokenService accessTokenService) {
+    public AuthController(AccessTokenService accessTokenService, ApiRateLimiter rateLimiter) {
         this.accessTokenService = accessTokenService;
+        this.rateLimiter = rateLimiter;
     }
 
     @PostMapping("/verify")
-    public ResponseEntity<VerifyResponse> verify(
+    public ResponseEntity<?> verify(
             @RequestBody(required = false) VerifyRequest request,
             HttpServletRequest httpRequest) {
+        if (!rateLimiter.allow("auth:" + httpRequest.getRemoteAddr(), 5, Duration.ofMinutes(1))) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .body(Map.of("error", "Too many access-code attempts. Try again in a minute."));
+        }
         String code = request == null ? null : request.code();
         String token = accessTokenService.issueToken(code);
         if (token == null) {

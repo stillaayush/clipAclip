@@ -25,7 +25,8 @@ class JobControllerTest {
     @BeforeEach
     void setUp() {
         jobService = new StubJobService();
-        mockMvc = MockMvcBuilders.standaloneSetup(new JobController(jobService)).build();
+        mockMvc = MockMvcBuilders.standaloneSetup(
+                new JobController(jobService, new ApiRateLimiter())).build();
     }
 
     @Test
