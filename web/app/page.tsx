@@ -1,0 +1,544 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ChangeEvent, DragEvent, FormEvent, ReactNode } from "react";
+
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8080";
+
+type Clip = {
+  file: string;
+  start_seconds: number;
+  end_seconds: number;
+  score: number;
+  transcript: string;
+};
+
+type Job = {
+  jobId: string;
+  status: "QUEUED" | "PROCESSING" | "DONE" | "FAILED";
+  error?: string | null;
+  clips: Clip[];
+};
+
+type Shape = "vertical" | "square" | "horizontal";
+type SourceTab = "upload" | "link";
+
+async function responseError(response: Response): Promise<string> {
+  try {
+    const body = await response.json();
+    return typeof body.error === "string" ? body.error : `Request failed (${response.status}).`;
+  } catch {
+    return `Request failed (${response.status}).`;
+  }
+}
+
+function formatTime(seconds: number): string {
+  const wholeSeconds = Math.max(0, Math.floor(seconds));
+  const minutes = Math.floor(wholeSeconds / 60);
+  const remainder = wholeSeconds % 60;
+  return `${minutes}:${remainder.toString().padStart(2, "0")}`;
+}
+
+function ClipCard({ clip, jobId, token, index }: {
+  clip: Clip;
+  jobId: string;
+  token: string;
+  index: number;
+}) {
+  const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const filename = clip.file.split(/[\\/]/).pop() || `clip-${index + 1}.mp4`;
+  const mediaEndpoint = `${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/clips/${encodeURIComponent(filename)}`;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let objectUrl: string | null = null;
+    setLoadError("");
+
+    fetch(mediaEndpoint, {
+      headers: { "X-Access-Token": token },
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) {
+          throw new Error(await responseError(response));
+        }
+        return response.blob();
+      })
+      .then((blob) => {
+        objectUrl = URL.createObjectURL(blob);
+        setVideoUrl(objectUrl);
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) {
+          setLoadError(error instanceof Error ? error.message : "Could not load preview.");
+        }
+      });
+
+    return () => {
+      controller.abort();
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+  }, [mediaEndpoint, token]);
+
+  const download = () => {
+    if (!videoUrl) return;
+    const anchor = document.createElement("a");
+    anchor.href = videoUrl;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  };
+
+  return (
+    <article className="overflow-hidden rounded-2xl border border-line bg-[#11141c]">
+      <div className="relative aspect-video bg-black">
+        {videoUrl ? (
+          <video className="h-full w-full object-contain" controls preload="metadata" src={videoUrl}>
+            Your browser does not support video playback.
+          </video>
+        ) : (
+          <div className="flex h-full flex-col items-center justify-center gap-2 px-4 text-center text-sm text-slate-400">
+            <span className="h-5 w-5 animate-spin rounded-full border-2 border-slate-700 border-t-[#9af25c]" />
+            {loadError || "Loading secure preview…"}
+          </div>
+        )}
+      </div>
+      <div className="space-y-4 p-4">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <p className="text-sm font-semibold text-white">Clip {String(index + 1).padStart(2, "0")}</p>
+            <p className="mt-1 text-xs text-slate-400">
+              {formatTime(clip.start_seconds)} – {formatTime(clip.end_seconds)}
+            </p>
+          </div>
+          <span className="rounded-full border border-[#9af25c]/25 bg-[#9af25c]/10 px-2.5 py-1 text-xs font-semibold text-[#b8ff84]">
+            {Math.round(clip.score * 100)} score
+          </span>
+        </div>
+        <p className="min-h-10 text-sm leading-5 text-slate-300">
+          {clip.transcript || <span className="text-slate-500">No transcript detected</span>}
+        </p>
+        <button
+          className="w-full rounded-xl bg-[#9af25c] px-4 py-2.5 text-sm font-bold text-[#11180d] transition hover:bg-[#b2ff7e] disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400"
+          disabled={!videoUrl}
+          onClick={download}
+          type="button"
+        >
+          Download MP4
+        </button>
+      </div>
+    </article>
+  );
+}
+
+function ComingSoon({ title, description, children }: {
+  title: string;
+  description: string;
+  children: ReactNode;
+}) {
+  return (
+    <section className="rounded-2xl border border-line bg-[#0e1118] p-4 opacity-75">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h3 className="text-sm font-semibold text-slate-200">{title}</h3>
+          <p className="mt-1 text-xs leading-5 text-slate-500">{description}</p>
+        </div>
+        <span className="shrink-0 rounded-full border border-slate-700 px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+          Milestone 2
+        </span>
+      </div>
+      <div className="pointer-events-none mt-4 select-none" aria-disabled="true">
+        {children}
+      </div>
+    </section>
+  );
+}
+
+export default function Home() {
+  const [ready, setReady] = useState(false);
+  const [token, setToken] = useState("");
+  const [accessCode, setAccessCode] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [authLoading, setAuthLoading] = useState(false);
+  const [sourceTab, setSourceTab] = useState<SourceTab>("upload");
+  const [file, setFile] = useState<File | null>(null);
+  const [shape, setShape] = useState<Shape>("vertical");
+  const [length, setLength] = useState(30);
+  const [top, setTop] = useState(5);
+  const [dragging, setDragging] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState("");
+  const [jobId, setJobId] = useState("");
+  const [job, setJob] = useState<Job | null>(null);
+  const [pollError, setPollError] = useState("");
+  const fileInput = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setToken(window.localStorage.getItem("clipaclip-token") ?? "");
+    setReady(true);
+  }, []);
+
+  useEffect(() => {
+    if (!token || !jobId) return;
+    let cancelled = false;
+    let timeout: number | undefined;
+
+    const poll = async () => {
+      try {
+        const response = await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}`, {
+          headers: { "X-Access-Token": token },
+        });
+        if (!response.ok) {
+          throw new Error(await responseError(response));
+        }
+        const result = await response.json() as Job;
+        if (cancelled) return;
+        setJob(result);
+        setPollError("");
+        if (result.status !== "DONE" && result.status !== "FAILED") {
+          timeout = window.setTimeout(poll, 1800);
+        }
+      } catch (error) {
+        if (cancelled) return;
+        setPollError(error instanceof Error ? error.message : "Could not check job status.");
+        timeout = window.setTimeout(poll, 3000);
+      }
+    };
+
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timeout) window.clearTimeout(timeout);
+    };
+  }, [jobId, token]);
+
+  const chooseFile = useCallback((candidate: File | undefined) => {
+    if (!candidate) return;
+    if (!/\.(mp4|mkv)$/i.test(candidate.name)) {
+      setUploadError("Choose a video file with an .mp4 or .mkv extension.");
+      setFile(null);
+      return;
+    }
+    setUploadError("");
+    setFile(candidate);
+  }, []);
+
+  const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+    chooseFile(event.target.files?.[0]);
+  };
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setDragging(false);
+    chooseFile(event.dataTransfer.files[0]);
+  };
+
+  const unlock = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setAuthError("");
+    setAuthLoading(true);
+    try {
+      const response = await fetch(`${API_BASE}/api/auth/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: accessCode }),
+      });
+      if (!response.ok) {
+        throw new Error("That access code isn’t valid. Check it and try again.");
+      }
+      const result = await response.json() as { valid: boolean; token: string };
+      if (!result.valid || !result.token) {
+        throw new Error("The access code could not be verified.");
+      }
+      window.localStorage.setItem("clipaclip-token", result.token);
+      setToken(result.token);
+      setAccessCode("");
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : "Could not connect to clipAclip.");
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const logout = () => {
+    window.localStorage.removeItem("clipaclip-token");
+    setToken("");
+    setJob(null);
+    setJobId("");
+  };
+
+  const submitUpload = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!file || !token) return;
+    setUploading(true);
+    setUploadError("");
+    setPollError("");
+    setJob(null);
+    setJobId("");
+
+    const formData = new FormData();
+    formData.append("file", file);
+    formData.append("shape", shape);
+    formData.append("length", String(length));
+    formData.append("top", String(top));
+
+    try {
+      const response = await fetch(`${API_BASE}/api/jobs`, {
+        method: "POST",
+        headers: { "X-Access-Token": token },
+        body: formData,
+      });
+      if (!response.ok) {
+        throw new Error(await responseError(response));
+      }
+      const result = await response.json() as Job;
+      setJob(result);
+      setJobId(result.jobId);
+    } catch (error) {
+      setUploadError(error instanceof Error ? error.message : "Upload failed. Please try again.");
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  if (!ready) {
+    return <main className="min-h-screen bg-ink" aria-label="Loading clipAclip" />;
+  }
+
+  if (!token) {
+    return (
+      <main className="flex min-h-screen items-center justify-center px-5 py-10">
+        <div className="grid w-full max-w-5xl overflow-hidden rounded-[2rem] border border-line bg-[#10131b] shadow-2xl shadow-black/40 md:grid-cols-[1.05fr_0.95fr]">
+          <section className="flex flex-col justify-between p-8 sm:p-12">
+            <a className="flex items-center gap-3 text-lg font-bold tracking-tight" href="#">
+              <span className="grid h-10 w-10 place-items-center rounded-xl bg-[#9af25c] text-[#11180d]">C</span>
+              clipAclip
+            </a>
+            <div className="py-12">
+              <p className="mb-4 text-xs font-bold uppercase tracking-[0.22em] text-[#9af25c]">Creator access</p>
+              <h1 className="max-w-md text-4xl font-semibold leading-tight tracking-tight text-white sm:text-5xl">
+                Your best plays, <span className="text-slate-500">ready to share.</span>
+              </h1>
+              <p className="mt-5 max-w-sm text-sm leading-6 text-slate-400">
+                Unlock your studio to find the standout moments hidden in your gameplay recordings.
+              </p>
+              <form className="mt-9 max-w-sm space-y-3" onSubmit={unlock}>
+                <label className="block text-xs font-semibold text-slate-300" htmlFor="access-code">Access code</label>
+                <input
+                  autoComplete="one-time-code"
+                  className="w-full rounded-xl border border-line bg-[#0a0c11] px-4 py-3 text-sm text-white placeholder:text-slate-600"
+                  id="access-code"
+                  onChange={(event) => setAccessCode(event.target.value)}
+                  placeholder="Enter your invite code"
+                  required
+                  value={accessCode}
+                />
+                {authError && <p className="text-sm text-rose-300" role="alert">{authError}</p>}
+                <button
+                  className="w-full rounded-xl bg-[#9af25c] px-4 py-3 text-sm font-bold text-[#11180d] transition hover:bg-[#b2ff7e] disabled:cursor-wait disabled:opacity-70"
+                  disabled={authLoading}
+                  type="submit"
+                >
+                  {authLoading ? "Verifying…" : "Unlock studio"}
+                </button>
+              </form>
+            </div>
+            <p className="text-xs text-slate-600">Private creator preview · clipAclip</p>
+          </section>
+          <aside className="relative hidden min-h-[560px] overflow-hidden border-l border-line bg-[#151a20] p-10 md:flex md:flex-col md:justify-between">
+            <div className="absolute -right-20 -top-20 h-80 w-80 rounded-full bg-[#9af25c]/10 blur-3xl" />
+            <div className="relative flex justify-end">
+              <span className="rounded-full border border-white/10 bg-black/20 px-3 py-1.5 text-xs text-slate-300">MILESTONE 1</span>
+            </div>
+            <div className="relative space-y-4">
+              <div className="rounded-2xl border border-white/10 bg-black/25 p-5 backdrop-blur">
+                <div className="flex items-center justify-between text-xs text-slate-400">
+                  <span>ROUND 18 · ASCENT</span><span className="text-[#b8ff84]">ACE MOMENT</span>
+                </div>
+                <div className="mt-5 flex h-36 items-end gap-1.5">
+                  {[24, 38, 29, 62, 46, 80, 56, 95, 50, 72, 43, 86, 62, 37, 73, 52, 94, 58, 34, 69, 48, 82, 43, 65].map((height, index) => (
+                    <span className="flex-1 rounded-t-sm bg-[#9af25c]/70" key={index} style={{ height: `${height}%` }} />
+                  ))}
+                </div>
+                <div className="mt-4 flex justify-between text-[10px] text-slate-600"><span>04:12</span><span>04:42</span></div>
+              </div>
+              <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-[#10131b]/80 p-4">
+                <span className="grid h-10 w-10 place-items-center rounded-xl bg-[#9af25c]/10 text-sm font-bold text-[#b8ff84]">01</span>
+                <div><p className="text-sm font-semibold text-white">Highlights, found.</p><p className="mt-1 text-xs text-slate-500">Ranked, clipped, and ready to review.</p></div>
+              </div>
+            </div>
+            <p className="relative text-xs text-slate-500">A smarter starting point for every recording.</p>
+          </aside>
+        </div>
+      </main>
+    );
+  }
+
+  return (
+    <main className="min-h-screen px-4 py-5 sm:px-7 lg:px-10">
+      <div className="mx-auto max-w-7xl">
+        <header className="flex items-center justify-between border-b border-line pb-5">
+          <div className="flex items-center gap-3">
+            <span className="grid h-10 w-10 place-items-center rounded-xl bg-[#9af25c] text-lg font-black text-[#11180d]">C</span>
+            <div><p className="font-bold tracking-tight text-white">clipAclip</p><p className="text-[11px] text-slate-500">CREATOR STUDIO</p></div>
+          </div>
+          <div className="flex items-center gap-3">
+            <span className="hidden items-center gap-2 rounded-full border border-line px-3 py-1.5 text-xs text-slate-400 sm:inline-flex">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#9af25c]" /> Studio unlocked
+            </span>
+            <button className="rounded-lg border border-line px-3 py-2 text-xs font-semibold text-slate-300 transition hover:border-slate-500 hover:text-white" onClick={logout} type="button">
+              Lock studio
+            </button>
+          </div>
+        </header>
+
+        <section className="mb-8 mt-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
+          <div>
+            <p className="text-xs font-bold uppercase tracking-[0.2em] text-[#9af25c]">Your next highlight starts here</p>
+            <h1 className="mt-2 text-3xl font-semibold tracking-tight text-white sm:text-4xl">Create a clip session</h1>
+            <p className="mt-2 max-w-xl text-sm leading-6 text-slate-400">Upload a recording, tune your output, and let clipAclip surface the moments worth sharing.</p>
+          </div>
+          <span className="w-fit rounded-full border border-line bg-[#11141c] px-3 py-1.5 text-xs text-slate-400">MILESTONE 1 · LOCAL PROCESSING</span>
+        </section>
+
+        <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1.35fr)_minmax(320px,0.65fr)]">
+          <section className="rounded-2xl border border-line bg-[#11141c] p-5 sm:p-6">
+            <div className="flex items-center justify-between gap-3">
+              <div><h2 className="font-semibold text-white">Source recording</h2><p className="mt-1 text-xs text-slate-500">Choose what you want to turn into clips.</p></div>
+              <span className="text-xs text-slate-500">01 / 02</span>
+            </div>
+            <div className="mt-5 inline-flex rounded-xl border border-line bg-[#0b0d12] p-1">
+              <button className={`rounded-lg px-3 py-2 text-xs font-semibold ${sourceTab === "upload" ? "bg-[#282d39] text-white" : "text-slate-500 hover:text-slate-300"}`} onClick={() => setSourceTab("upload")} type="button">Direct upload</button>
+              <button aria-disabled="true" className="flex cursor-not-allowed items-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold text-slate-600 opacity-70" disabled title="Paste link is coming in Milestone 2" type="button">Paste link <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] uppercase tracking-wide text-slate-400">Coming Soon</span></button>
+            </div>
+
+            {sourceTab === "upload" ? (
+              <form className="mt-5" onSubmit={submitUpload}>
+                <input accept=".mp4,.mkv,video/mp4,video/x-matroska" className="sr-only" onChange={handleFileChange} ref={fileInput} type="file" />
+                <div
+                  className="drop-target flex min-h-64 cursor-pointer flex-col items-center justify-center rounded-2xl border border-dashed border-slate-700 bg-[#0c0f15] px-5 py-8 text-center"
+                  data-dragging={dragging}
+                  onClick={() => fileInput.current?.click()}
+                  onDragEnter={(event) => { event.preventDefault(); setDragging(true); }}
+                  onDragLeave={(event) => { event.preventDefault(); setDragging(false); }}
+                  onDragOver={(event) => event.preventDefault()}
+                  onDrop={handleDrop}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") fileInput.current?.click(); }}
+                >
+                  <span className="grid h-12 w-12 place-items-center rounded-2xl border border-line bg-[#151923] text-xl text-[#b8ff84]">↑</span>
+                  <p className="mt-4 text-sm font-semibold text-white">{file ? file.name : "Drop your gameplay video here"}</p>
+                  <p className="mt-2 text-xs text-slate-500">{file ? `${(file.size / (1024 * 1024)).toFixed(1)} MB · Ready to process` : "or click to browse your files"}</p>
+                  <span className="mt-4 rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-slate-300">MP4 or MKV · up to 2 GB</span>
+                </div>
+                {uploadError && <p className="mt-3 text-sm text-rose-300" role="alert">{uploadError}</p>}
+                <div className="mt-5 flex flex-col justify-between gap-3 border-t border-line pt-5 sm:flex-row sm:items-center">
+                  <p className="text-xs leading-5 text-slate-500">Your upload stays on this local machine while the worker finds highlights.</p>
+                  <button className="shrink-0 rounded-xl bg-[#9af25c] px-5 py-3 text-sm font-bold text-[#11180d] transition hover:bg-[#b2ff7e] disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400" disabled={!file || uploading} type="submit">
+                    {uploading ? "Uploading…" : "Find my clips"}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="mt-5 flex min-h-64 flex-col items-center justify-center rounded-2xl border border-dashed border-slate-700 bg-[#0c0f15] px-6 text-center">
+                <span className="rounded-full border border-slate-700 px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">Coming soon</span>
+                <h3 className="mt-4 text-base font-semibold text-white">Bring a link, skip the upload</h3>
+                <p className="mt-2 max-w-sm text-sm leading-6 text-slate-500">Paste a video URL to import a recording directly. Link imports will arrive in a future milestone.</p>
+              </div>
+            )}
+          </section>
+
+          <aside className="space-y-5 rounded-2xl border border-line bg-[#11141c] p-5 sm:p-6">
+            <div className="flex items-center justify-between">
+              <div><h2 className="font-semibold text-white">Clip settings</h2><p className="mt-1 text-xs text-slate-500">Make every export fit your feed.</p></div>
+              <span className="text-xs text-slate-500">02 / 02</span>
+            </div>
+            <fieldset>
+              <legend className="mb-2 text-xs font-semibold text-slate-300">Aspect ratio</legend>
+              <div className="grid grid-cols-3 gap-2">
+                {([
+                  ["vertical", "9:16", "Vertical"],
+                  ["square", "1:1", "Square"],
+                  ["horizontal", "16:9", "Horizontal"],
+                ] as const).map(([value, ratio, label]) => (
+                  <button className={`rounded-xl border px-2 py-3 text-center transition ${shape === value ? "border-[#9af25c]/60 bg-[#9af25c]/10 text-white" : "border-line bg-[#0b0d12] text-slate-400 hover:border-slate-600"}`} key={value} onClick={() => setShape(value)} type="button">
+                    <span className="block text-xs font-bold">{ratio}</span><span className="mt-1 block text-[10px]">{label}</span>
+                  </button>
+                ))}
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend className="mb-2 text-xs font-semibold text-slate-300">Clip length</legend>
+              <div className="grid grid-cols-3 gap-2">
+                {[15, 30, 60].map((seconds) => (
+                  <button className={`rounded-xl border py-2.5 text-xs font-semibold transition ${length === seconds ? "border-[#9af25c]/60 bg-[#9af25c]/10 text-[#b8ff84]" : "border-line bg-[#0b0d12] text-slate-400 hover:border-slate-600"}`} key={seconds} onClick={() => setLength(seconds)} type="button">{seconds}s</button>
+                ))}
+              </div>
+            </fieldset>
+            <div>
+              <div className="mb-2 flex items-center justify-between">
+                <label className="text-xs font-semibold text-slate-300" htmlFor="max-clips">Max clips</label>
+                <span className="rounded-md bg-[#252a34] px-2 py-1 text-xs font-bold text-white">{top}</span>
+              </div>
+              <input className="range-slider w-full cursor-pointer" id="max-clips" max="10" min="1" onChange={(event) => setTop(Number(event.target.value))} type="range" value={top} />
+              <div className="mt-1 flex justify-between text-[10px] text-slate-600"><span>1 clip</span><span>10 clips</span></div>
+            </div>
+            <div className="space-y-3 border-t border-line pt-4">
+              <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-slate-500">Coming in Milestone 2</p>
+              <ComingSoon description="Choose a camera region and keep it in frame." title="Facecam box">
+                <div className="flex items-center justify-between rounded-xl border border-line bg-[#11141c] p-3 text-xs text-slate-500"><span>Auto-detect facecam</span><span className="h-5 w-9 rounded-full bg-slate-800" /></div>
+              </ComingSoon>
+              <ComingSoon description="Burn in captions with your own style." title="Auto-captions">
+                <div className="grid grid-cols-2 gap-2">
+                  <input aria-label="Caption font size" className="w-full rounded-lg border border-line bg-[#0b0d12] px-2 py-2 text-xs text-slate-500" disabled placeholder="Font size" />
+                  <input aria-label="Caption color" className="w-full rounded-lg border border-line bg-[#0b0d12] px-2 py-2 text-xs text-slate-500" disabled placeholder="Color" />
+                  <button className="col-span-2 rounded-lg border border-line px-2 py-2 text-xs text-slate-500" disabled type="button">Upload local .ttf / .otf font</button>
+                </div>
+              </ComingSoon>
+              <ComingSoon description="Fine-tune levels for a polished final mix." title="Audio equalizer">
+                <div className="flex h-10 items-end justify-center gap-1.5 rounded-xl border border-line bg-[#11141c] px-4 py-2">
+                  {[35, 65, 45, 80, 52, 92, 40, 70, 50, 83, 35, 62].map((height, index) => (
+                    <span className="equalizer-bar w-1 rounded-full bg-slate-600" key={index} style={{ height: `${height}%` }} />
+                  ))}
+                </div>
+              </ComingSoon>
+            </div>
+          </aside>
+        </div>
+
+        {(job || uploading || pollError) && (
+          <section className="mt-8 scroll-mt-8" aria-live="polite">
+            <div className="mb-4 flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
+              <div>
+                <p className="text-xs font-bold uppercase tracking-[0.2em] text-[#9af25c]">Processing & results</p>
+                <h2 className="mt-2 text-2xl font-semibold text-white">Your clip session</h2>
+              </div>
+              {job && <span className={`w-fit rounded-full border px-3 py-1.5 text-xs font-semibold ${job.status === "DONE" ? "border-[#9af25c]/30 bg-[#9af25c]/10 text-[#b8ff84]" : job.status === "FAILED" ? "border-rose-500/30 bg-rose-500/10 text-rose-300" : "border-line bg-[#11141c] text-slate-300"}`}>{job.status}</span>}
+            </div>
+            {uploading && <p className="rounded-xl border border-line bg-[#11141c] p-4 text-sm text-slate-300">Uploading your recording…</p>}
+            {pollError && <p className="mb-4 rounded-xl border border-rose-500/30 bg-rose-500/5 p-4 text-sm text-rose-300" role="alert">{pollError} Retrying status check…</p>}
+            {job?.status === "QUEUED" && <p className="rounded-xl border border-line bg-[#11141c] p-4 text-sm text-slate-300">Your recording is queued for processing.</p>}
+            {job?.status === "PROCESSING" && <p className="flex items-center gap-3 rounded-xl border border-line bg-[#11141c] p-4 text-sm text-slate-300"><span className="h-4 w-4 animate-spin rounded-full border-2 border-slate-700 border-t-[#9af25c]" />Listening for big moments and ranking your clips…</p>}
+            {job?.status === "FAILED" && <p className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-4 text-sm text-rose-300" role="alert">{job.error || "The worker could not process this recording."}</p>}
+            {job?.status === "DONE" && (
+              job.clips.length > 0 ? (
+                <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+                  {job.clips.map((clip, index) => <ClipCard clip={clip} index={index} jobId={job.jobId} key={`${clip.file}-${index}`} token={token} />)}
+                </div>
+              ) : (
+                <div className="rounded-2xl border border-line bg-[#11141c] p-6 text-sm text-slate-400">Processing completed, but no highlight moments were detected. Try a longer recording or a different clip length.</div>
+              )
+            )}
+          </section>
+        )}
+
+        <footer className="mt-12 border-t border-line py-5 text-center text-xs text-slate-600">clipAclip Creator Studio · Your recordings stay on your machine</footer>
+      </div>
+    </main>
+  );
+}

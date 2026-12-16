@@ -1,11 +1,16 @@
 .venv/
 samples/
 output/
+uploads/
 data/
 !data/
 data/*
 !data/answer_key/
 !data/answer_key/**
+web/node_modules/
+web/.next/
+web/*.tsbuildinfo
+api/target/
 __pycache__/
 *.mp4
 *.mkv

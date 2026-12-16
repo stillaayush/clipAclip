@@ -14,8 +14,8 @@ can quickly find and publish their best moments.
   transcripts. Caption styling and burn-in can be added in the review/export
   experience.
 
-The current Phase 1 implementation is the local Python worker. The API and web
-directories are placeholders for Phase 2.
+Milestone 1 includes a Spring Boot API and Next.js Creator Studio connected to
+the local Python worker. Processing is local, and job status is held in memory.
 
 ## Architecture
 
@@ -23,16 +23,13 @@ directories are placeholders for Phase 2.
 Creator
   |
   v
-Next.js + TypeScript (Phase 2)
+Next.js + TypeScript
   |
   v
-Spring Boot API (Phase 2) ---- PostgreSQL (Phase 2)
+Spring Boot API
   |
   v
-Redis job queue (Phase 2)
-  |
-  v
-Python worker (Phase 1)
+Python worker
   |-- FFmpeg audio extraction and clip rendering
   |-- loud-moment detection (NumPy)
   |-- speech transcription and reaction scoring (faster-whisper)
@@ -41,9 +38,32 @@ Python worker (Phase 1)
 Ranked clips + output/metadata.json
 ```
 
-In the Phase 1 local workflow, run the Python worker directly on a recording.
-Phase 2 will connect the web upload and review flow to the worker through the
-API and queue.
+The Creator Studio uploads recordings to the local API, which runs the worker
+and serves the resulting ranked clips for review and download.
+
+## Run the application
+
+Requirements: Java 17+, Node.js 18.18+, npm, Python with
+`worker/requirements.txt` installed in `.venv`, and FFmpeg on `PATH`.
+
+In the first PowerShell terminal, from the repository root:
+
+```powershell
+Set-Location api
+.\mvnw.cmd spring-boot:run
+```
+
+In a second terminal:
+
+```powershell
+Set-Location web
+npm install
+npm run dev
+```
+
+Open `http://localhost:3000`. The default access code is `CLIP2026`; set
+`CLIPACLIP_ACCESS_CODE` in the API environment to change it. Uploaded files and
+rendered clips are stored under the Git-ignored `uploads/` directory.
 
 ## Run the worker
 
