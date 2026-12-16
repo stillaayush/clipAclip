@@ -1,6 +1,11 @@
 .venv/
 samples/
 output/
+data/
+!data/
+data/*
+!data/answer_key/
+!data/answer_key/**
 __pycache__/
 *.mp4
 *.mkv
