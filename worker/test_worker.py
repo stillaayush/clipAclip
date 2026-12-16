@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from worker.cut_clips import cut, format_timestamp, parse_timestamp, read_times_file
+from worker.cut_clips import cut, format_timestamp, parse_facecam, parse_timestamp, read_times_file
 from worker.rank_and_merge import rank_and_merge
 from worker.transcribe import score_reaction
 
@@ -78,6 +79,28 @@ class ClipCutTests(unittest.TestCase):
             self.assertEqual(command[command.index("-t") + 1], "30")
             self.assertIn("crop=ih:ih,scale=1080:1080", command)
             self.assertTrue(output.parent.is_dir())
+
+    def test_facecam_cut_builds_vertical_split_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            video = root / "input.mp4"
+            video.touch()
+            output = root / "clip.mp4"
+
+            with patch("worker.cut_clips.subprocess.run") as run:
+                cut(video, "00:00", 15, output, facecam=(0.1, 0.2, 0.3, 0.4))
+
+            command = run.call_args.args[0]
+            filter_graph = command[command.index("-filter_complex") + 1]
+            self.assertIn("crop=iw*0.3:ih*0.4:iw*0.1:ih*0.2", filter_graph)
+            self.assertIn("scale=1080:640:force_original_aspect_ratio=increase", filter_graph)
+            self.assertIn("scale=1080:1280:force_original_aspect_ratio=increase", filter_graph)
+            self.assertIn("vstack=inputs=2,setsar=1", filter_graph)
+            self.assertIn("-map", command)
+
+    def test_facecam_coordinates_must_fit_inside_source_frame(self) -> None:
+        with self.assertRaises(argparse.ArgumentTypeError):
+            parse_facecam("0.8,0.2,0.3,0.4")
 
 
 if __name__ == "__main__":

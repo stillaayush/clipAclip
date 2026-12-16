@@ -6,7 +6,7 @@ Next.js, TypeScript, and Tailwind CSS frontend for the clipAclip Creator Studio.
 
 - Node.js 18.18 or newer
 - npm
-- The API running at `http://localhost:8080`
+- The API running at `http://localhost:8080` on the same machine as the Next.js server
 
 From the repository root in PowerShell, start the frontend with:
 
@@ -16,5 +16,7 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:3000`. To use another API URL, set
-`NEXT_PUBLIC_API_BASE_URL` before starting the development server.
+Open `http://localhost:3000`. Browser API requests use relative `/api` paths, which
+Next.js rewrites to the local API at `http://localhost:8080`. To make the app public,
+expose the Next.js server through a tunnel; the API remains on the same machine at
+port 8080.

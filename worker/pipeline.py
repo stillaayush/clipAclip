@@ -9,11 +9,17 @@ from pathlib import Path
 
 
 def _parser() -> argparse.ArgumentParser:
+    if __package__:
+        from .cut_clips import parse_facecam
+    else:
+        from cut_clips import parse_facecam
+
     parser = argparse.ArgumentParser(
         description="Detect, rank, and export short clips from a recording."
     )
     parser.add_argument("video", type=Path, help="Path to an MP4/MKV recording")
     parser.add_argument("--shape", choices=("vertical", "square", "horizontal"), default="vertical")
+    parser.add_argument("--facecam", type=parse_facecam, help="Normalized facecam crop as x,y,w,h")
     parser.add_argument("--length", type=int, choices=(15, 30, 60), default=30)
     parser.add_argument("--top", type=int, default=10, help="Maximum number of clips to export")
     parser.add_argument("--model", default="base", help="faster-whisper model size (default: base)")
@@ -80,6 +86,7 @@ def main(argv: list[str] | None = None) -> None:
             candidate.end - candidate.start,
             output_path,
             args.shape,
+            args.facecam,
         )
         metadata.append(
             {

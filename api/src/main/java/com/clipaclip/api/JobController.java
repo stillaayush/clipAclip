@@ -33,9 +33,10 @@ public class JobController {
             @RequestParam("file") MultipartFile file,
             @RequestParam(name = "shape", defaultValue = "vertical") String shape,
             @RequestParam(name = "length", defaultValue = "30") int length,
-            @RequestParam(name = "top", defaultValue = "10") int top) throws IOException {
+            @RequestParam(name = "top", defaultValue = "10") int top,
+            @RequestParam(name = "facecam", required = false) String facecam) throws IOException {
         return ResponseEntity.status(HttpStatus.ACCEPTED)
-                .body(jobService.createJob(file, shape, length, top));
+                .body(jobService.createJob(file, shape, length, top, facecam));
     }
 
     @GetMapping("/api/jobs/{jobId}")

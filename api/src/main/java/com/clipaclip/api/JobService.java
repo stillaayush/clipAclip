@@ -36,7 +36,7 @@ public class JobService {
     }
 
     public JobResponse createJob(
-            MultipartFile file, String shape, int length, int top) throws IOException {
+            MultipartFile file, String shape, int length, int top, String facecam) throws IOException {
         if (file == null || file.isEmpty()) {
             throw new IllegalArgumentException("Select a non-empty MP4 or MKV video.");
         }
@@ -48,6 +48,14 @@ public class JobService {
         }
         if (top < 1 || top > 10) {
             throw new IllegalArgumentException("Maximum clips must be between 1 and 10.");
+        }
+        if (facecam != null && !facecam.isBlank()) {
+            facecam = validateFacecam(facecam);
+            if (!"vertical".equals(shape)) {
+                throw new IllegalArgumentException("Facecam-on-top is only available for vertical clips.");
+            }
+        } else {
+            facecam = null;
         }
 
         String originalName = file.getOriginalFilename();
@@ -75,8 +83,9 @@ public class JobService {
 
         JobState job = new JobState(jobId);
         jobs.put(jobId, job);
+        String facecamCoordinates = facecam;
         try {
-            jobExecutor.execute(() -> processJob(job, videoPath, shape, length, top));
+            jobExecutor.execute(() -> processJob(job, videoPath, shape, length, top, facecamCoordinates));
         } catch (RuntimeException exception) {
             jobs.remove(jobId);
             throw new IOException("Could not queue the video-processing job.", exception);
@@ -114,7 +123,8 @@ public class JobService {
         return job;
     }
 
-    private void processJob(JobState job, Path videoPath, String shape, int length, int top) {
+    private void processJob(
+            JobState job, Path videoPath, String shape, int length, int top, String facecam) {
         job.status = JobStatus.PROCESSING;
         try {
             Path outputDirectory = videoPath.getParent().resolve("output");
@@ -131,14 +141,19 @@ public class JobService {
                 throw new IOException("Worker pipeline not found at " + pipeline);
             }
 
-            Process process = new ProcessBuilder(
+            List<String> command = new ArrayList<>(List.of(
                     python.toString(),
                     pipeline.toString(),
                     videoPath.toString(),
                     "--shape", shape,
                     "--length", Integer.toString(length),
                     "--top", Integer.toString(top),
-                    "--output-dir", outputDirectory.toString())
+                    "--output-dir", outputDirectory.toString()));
+            if (facecam != null) {
+                command.add("--facecam");
+                command.add(facecam);
+            }
+            Process process = new ProcessBuilder(command)
                     .directory(projectRoot.toFile())
                     .redirectErrorStream(true)
                     .start();
@@ -176,6 +191,30 @@ public class JobService {
             job.fail(message == null || message.isBlank()
                     ? exception.getClass().getSimpleName()
                     : message);
+        }
+    }
+
+    private static String validateFacecam(String facecam) {
+        String[] parts = facecam.split(",", -1);
+        if (parts.length != 4) {
+            throw new IllegalArgumentException("Facecam must contain normalized x,y,w,h coordinates.");
+        }
+        try {
+            double x = Double.parseDouble(parts[0].trim());
+            double y = Double.parseDouble(parts[1].trim());
+            double width = Double.parseDouble(parts[2].trim());
+            double height = Double.parseDouble(parts[3].trim());
+            if (!Double.isFinite(x) || !Double.isFinite(y)
+                    || !Double.isFinite(width) || !Double.isFinite(height)
+                    || x < 0 || y < 0 || width <= 0 || height <= 0
+                    || x + width > 1 || y + height > 1) {
+                throw new IllegalArgumentException(
+                        "Facecam coordinates must be within 0 to 1 and define a non-empty rectangle.");
+            }
+            return x + "," + y + "," + width + "," + height;
+        } catch (NumberFormatException exception) {
+            throw new IllegalArgumentException(
+                    "Facecam must contain normalized x,y,w,h coordinates.", exception);
         }
     }
 

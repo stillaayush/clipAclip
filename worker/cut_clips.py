@@ -10,14 +10,41 @@ Each non-empty line in the times file is ``start duration`` (for example
 from __future__ import annotations
 
 import argparse
+import math
 import subprocess
 from pathlib import Path
+
+Facecam = tuple[float, float, float, float]
 
 SHAPES = {
     "vertical": "crop=ih*9/16:ih,scale=1080:1920",
     "square": "crop=ih:ih,scale=1080:1080",
     "horizontal": "scale=1920:1080",
 }
+
+
+def parse_facecam(value: str) -> Facecam:
+    """Parse normalized x,y,w,h coordinates for the facecam crop."""
+    try:
+        coordinates = tuple(float(part.strip()) for part in value.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("facecam must be four comma-separated numbers") from exc
+    if len(coordinates) != 4:
+        raise argparse.ArgumentTypeError("facecam must be four comma-separated numbers")
+    x, y, width, height = coordinates
+    if (
+        not all(math.isfinite(coordinate) for coordinate in coordinates)
+        or x < 0
+        or y < 0
+        or width <= 0
+        or height <= 0
+        or x + width > 1
+        or y + height > 1
+    ):
+        raise argparse.ArgumentTypeError(
+            "facecam coordinates must be within 0 to 1 and define a non-empty rectangle"
+        )
+    return x, y, width, height
 
 
 def parse_timestamp(value: str) -> float:
@@ -56,10 +83,15 @@ def cut(
     length: int | float,
     out: Path,
     shape: str = "vertical",
+    facecam: Facecam | None = None,
 ) -> None:
     """Cut one clip, transcoding it to the requested aspect ratio."""
     if shape not in SHAPES:
         raise ValueError(f"Unknown shape {shape!r}; choose from {', '.join(SHAPES)}")
+    if facecam is not None:
+        facecam = parse_facecam(",".join(str(coordinate) for coordinate in facecam))
+        if shape != "vertical":
+            raise ValueError("Facecam-on-top is only available for vertical clips")
     parse_timestamp(start)
     if length <= 0:
         raise ValueError("Clip duration must be greater than zero")
@@ -70,10 +102,25 @@ def cut(
     cmd = [
         "ffmpeg", "-loglevel", "error", "-y",
         "-ss", start, "-i", str(video), "-t", f"{length:g}",
-        "-vf", SHAPES[shape],
-        "-c:v", "libx264", "-c:a", "aac",
-        str(out),
     ]
+    if facecam is not None:
+        x, y, width, height = facecam
+        cmd.extend([
+            "-filter_complex",
+            (
+                f"[0:v]split=2[face_src][game_src];"
+                f"[face_src]crop=iw*{width}:ih*{height}:iw*{x}:ih*{y},"
+                "scale=1080:640:force_original_aspect_ratio=increase,"
+                "crop=1080:640[face];"
+                "[game_src]scale=1080:1280:force_original_aspect_ratio=increase,"
+                "crop=1080:1280[game];"
+                "[face][game]vstack=inputs=2,setsar=1[v]"
+            ),
+            "-map", "[v]", "-map", "0:a?",
+        ])
+    else:
+        cmd.extend(["-vf", SHAPES[shape]])
+    cmd.extend(["-c:v", "libx264", "-c:a", "aac", str(out)])
     subprocess.run(cmd, check=True)
 
 
@@ -103,6 +150,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("video", type=Path)
     parser.add_argument("times_file", type=Path)
     parser.add_argument("--shape", choices=SHAPES, default="vertical")
+    parser.add_argument("--facecam", type=parse_facecam)
     parser.add_argument("--output-dir", type=Path, default=Path("output"))
     args = parser.parse_args(argv)
 
@@ -118,7 +166,7 @@ def main(argv: list[str] | None = None) -> None:
 
     for index, (start, duration) in enumerate(entries, start=1):
         out = args.output_dir / f"{args.video.stem}_clip{index:02d}.mp4"
-        cut(args.video, start, duration, out, args.shape)
+        cut(args.video, start, duration, out, args.shape, args.facecam)
         print(f"saved {out}")
 
 

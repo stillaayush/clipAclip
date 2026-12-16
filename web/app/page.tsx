@@ -1,9 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ChangeEvent, DragEvent, FormEvent, ReactNode } from "react";
-
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8080";
+import type { ChangeEvent, DragEvent, FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 
 type Clip = {
   file: string;
@@ -22,6 +20,261 @@ type Job = {
 
 type Shape = "vertical" | "square" | "horizontal";
 type SourceTab = "upload" | "link";
+type FacecamRect = { x: number; y: number; w: number; h: number };
+type PreviewFrame = { left: number; top: number; width: number; height: number };
+type FacecamInteraction = {
+  mode: "draw" | "move" | "nw" | "ne" | "sw" | "se";
+  startX: number;
+  startY: number;
+  initial: FacecamRect;
+};
+
+const INITIAL_FACECAM_RECT: FacecamRect = { x: 0.67, y: 0.04, w: 0.29, h: 0.29 };
+const FACECAM_PRESETS: { label: string; value: string; x: number; y: number }[] = [
+  { label: "Top-Left", value: "top-left", x: 0.04, y: 0.04 },
+  { label: "Top-Right", value: "top-right", x: 0.67, y: 0.04 },
+  { label: "Bottom-Left", value: "bottom-left", x: 0.04, y: 0.67 },
+  { label: "Bottom-Right", value: "bottom-right", x: 0.67, y: 0.67 },
+];
+const FACECAM_HANDLE_CLASSES = {
+  nw: "-top-1.5 -left-1.5 cursor-nw-resize",
+  ne: "-top-1.5 -right-1.5 cursor-ne-resize",
+  sw: "-bottom-1.5 -left-1.5 cursor-sw-resize",
+  se: "-bottom-1.5 -right-1.5 cursor-se-resize",
+};
+
+function FacecamBoxSettings({
+  file,
+  enabled,
+  onEnabledChange,
+  rect,
+  onRectChange,
+  shape,
+}: {
+  file: File | null;
+  enabled: boolean;
+  onEnabledChange: (enabled: boolean) => void;
+  rect: FacecamRect;
+  onRectChange: (rect: FacecamRect) => void;
+  shape: Shape;
+}) {
+  const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const [previewFrame, setPreviewFrame] = useState<PreviewFrame | null>(null);
+  const [preset, setPreset] = useState("top-right");
+  const containerRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const frameOverlayRef = useRef<HTMLDivElement>(null);
+  const interactionRef = useRef<FacecamInteraction | null>(null);
+
+  const measureFrame = useCallback(() => {
+    const container = containerRef.current;
+    const video = videoRef.current;
+    if (!container || !video?.videoWidth || !video.videoHeight) return;
+    const bounds = container.getBoundingClientRect();
+    const scale = Math.min(bounds.width / video.videoWidth, bounds.height / video.videoHeight);
+    const width = video.videoWidth * scale;
+    const height = video.videoHeight * scale;
+    setPreviewFrame({
+      left: ((bounds.width - width) / 2 / bounds.width) * 100,
+      top: ((bounds.height - height) / 2 / bounds.height) * 100,
+      width: (width / bounds.width) * 100,
+      height: (height / bounds.height) * 100,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!file) {
+      setVideoUrl(null);
+      setPreviewFrame(null);
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    setVideoUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || !videoUrl) return;
+    const observer = new ResizeObserver(measureFrame);
+    observer.observe(container);
+    measureFrame();
+    return () => observer.disconnect();
+  }, [measureFrame, videoUrl]);
+
+  const pointerPosition = (event: ReactPointerEvent<HTMLElement>) => {
+    const bounds = frameOverlayRef.current?.getBoundingClientRect();
+    if (!bounds) return { x: 0, y: 0 };
+    return {
+      x: Math.min(1, Math.max(0, (event.clientX - bounds.left) / bounds.width)),
+      y: Math.min(1, Math.max(0, (event.clientY - bounds.top) / bounds.height)),
+    };
+  };
+
+  const beginInteraction = (
+    event: ReactPointerEvent<HTMLElement>,
+    mode: FacecamInteraction["mode"],
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const position = pointerPosition(event);
+    interactionRef.current = {
+      mode,
+      startX: position.x,
+      startY: position.y,
+      initial: rect,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const updateInteraction = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const interaction = interactionRef.current;
+    if (!interaction) return;
+    const position = pointerPosition(event);
+    const dx = position.x - interaction.startX;
+    const dy = position.y - interaction.startY;
+    const initial = interaction.initial;
+    let next: FacecamRect;
+
+    if (interaction.mode === "draw") {
+      const startX = Math.min(interaction.startX, position.x);
+      const startY = Math.min(interaction.startY, position.y);
+      next = {
+        x: Math.min(startX, 0.97),
+        y: Math.min(startY, 0.97),
+        w: Math.max(0.03, Math.abs(dx)),
+        h: Math.max(0.03, Math.abs(dy)),
+      };
+      next.w = Math.min(next.w, 1 - next.x);
+      next.h = Math.min(next.h, 1 - next.y);
+    } else if (interaction.mode === "move") {
+      next = {
+        ...initial,
+        x: Math.min(1 - initial.w, Math.max(0, initial.x + dx)),
+        y: Math.min(1 - initial.h, Math.max(0, initial.y + dy)),
+      };
+    } else {
+      const left = interaction.mode === "nw" || interaction.mode === "sw";
+      const top = interaction.mode === "nw" || interaction.mode === "ne";
+      const x1 = left ? Math.min(initial.x + initial.w - 0.03, Math.max(0, initial.x + dx)) : initial.x;
+      const x2 = left ? initial.x + initial.w : Math.max(initial.x + 0.03, Math.min(1, initial.x + initial.w + dx));
+      const y1 = top ? Math.min(initial.y + initial.h - 0.03, Math.max(0, initial.y + dy)) : initial.y;
+      const y2 = top ? initial.y + initial.h : Math.max(initial.y + 0.03, Math.min(1, initial.y + initial.h + dy));
+      next = { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+    }
+    setPreset("custom");
+    onRectChange(next);
+  };
+
+  const selectPreset = (selected: typeof FACECAM_PRESETS[number]) => {
+    setPreset(selected.value);
+    onRectChange({
+      ...rect,
+      x: selected.x,
+      y: selected.y,
+      w: Math.min(rect.w, 1 - selected.x),
+      h: Math.min(rect.h, 1 - selected.y),
+    });
+  };
+
+  return (
+    <section className="rounded-2xl border border-line bg-[#0e1118] p-4">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h3 className="text-sm font-semibold text-slate-200">Facecam box</h3>
+          <p className="mt-1 text-xs leading-5 text-slate-500">Place a clean facecam panel above vertical gameplay.</p>
+        </div>
+      </div>
+      <label className="mt-4 flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line bg-[#11141c] p-3 text-xs text-slate-200">
+        <span>Put facecam on top (9:16 split layout)</span>
+        <input
+          checked={enabled}
+          className="h-4 w-4 accent-[#9af25c]"
+          disabled={shape !== "vertical"}
+          onChange={(event) => onEnabledChange(event.target.checked)}
+          type="checkbox"
+        />
+      </label>
+      {shape !== "vertical" && <p className="mt-2 text-xs text-slate-500">Choose vertical output to use the facecam layout.</p>}
+      {enabled && shape === "vertical" && (
+        <div className="mt-4 space-y-3">
+          <div className="grid grid-cols-2 gap-2">
+            {FACECAM_PRESETS.map((item) => (
+              <button
+                className={`rounded-lg border px-2 py-2 text-xs transition ${preset === item.value ? "border-[#9af25c]/60 bg-[#9af25c]/10 text-[#b8ff84]" : "border-line text-slate-400 hover:border-slate-600"}`}
+                key={item.value}
+                onClick={() => selectPreset(item)}
+                type="button"
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+          {file ? (
+            <div
+              className="relative aspect-video touch-none overflow-hidden rounded-xl border border-line bg-black"
+              ref={containerRef}
+            >
+              {videoUrl && (
+                <video
+                  className="h-full w-full object-contain"
+                  muted
+                  onLoadedMetadata={measureFrame}
+                  ref={videoRef}
+                  src={videoUrl}
+                />
+              )}
+              {previewFrame && (
+                <div
+                  className="absolute touch-none"
+                  ref={frameOverlayRef}
+                  onPointerDown={(event) => {
+                    if (event.target === event.currentTarget) beginInteraction(event, "draw");
+                  }}
+                  onPointerMove={updateInteraction}
+                  onPointerUp={() => { interactionRef.current = null; }}
+                  style={{
+                    left: `${previewFrame.left}%`,
+                    top: `${previewFrame.top}%`,
+                    width: `${previewFrame.width}%`,
+                    height: `${previewFrame.height}%`,
+                  }}
+                >
+                  <div
+                    className="absolute cursor-move border-2 border-[#9af25c] bg-[#9af25c]/25"
+                    onPointerDown={(event) => beginInteraction(event, "move")}
+                    style={{
+                      left: `${rect.x * 100}%`,
+                      top: `${rect.y * 100}%`,
+                      width: `${rect.w * 100}%`,
+                      height: `${rect.h * 100}%`,
+                    }}
+                  >
+                    {(["nw", "ne", "sw", "se"] as const).map((corner) => (
+                      <span
+                        className={`absolute h-3 w-3 rounded-full border border-[#11180d] bg-[#b8ff84] ${FACECAM_HANDLE_CLASSES[corner]}`}
+                        key={corner}
+                        onPointerDown={(event) => beginInteraction(event, corner)}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+              {!videoUrl && <p className="absolute inset-0 grid place-items-center text-xs text-slate-500">Loading local preview…</p>}
+            </div>
+          ) : (
+            <div className="grid aspect-video place-items-center rounded-xl border border-dashed border-slate-700 bg-[#0b0d12] px-4 text-center text-xs text-slate-500">
+              Select a local video to draw the facecam region.
+            </div>
+          )}
+          <p className="text-[11px] leading-5 text-slate-500">
+            Drag on the preview to draw a box, move it by dragging, or resize it with a corner handle.
+          </p>
+        </div>
+      )}
+    </section>
+  );
+}
 
 async function responseError(response: Response): Promise<string> {
   try {
@@ -48,7 +301,7 @@ function ClipCard({ clip, jobId, token, index }: {
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [loadError, setLoadError] = useState("");
   const filename = clip.file.split(/[\\/]/).pop() || `clip-${index + 1}.mp4`;
-  const mediaEndpoint = `${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/clips/${encodeURIComponent(filename)}`;
+  const mediaEndpoint = `/api/jobs/${encodeURIComponent(jobId)}/clips/${encodeURIComponent(filename)}`;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -167,6 +420,8 @@ export default function Home() {
   const [sourceTab, setSourceTab] = useState<SourceTab>("upload");
   const [file, setFile] = useState<File | null>(null);
   const [shape, setShape] = useState<Shape>("vertical");
+  const [facecamEnabled, setFacecamEnabled] = useState(false);
+  const [facecamRect, setFacecamRect] = useState<FacecamRect>(INITIAL_FACECAM_RECT);
   const [length, setLength] = useState(30);
   const [top, setTop] = useState(5);
   const [dragging, setDragging] = useState(false);
@@ -189,7 +444,7 @@ export default function Home() {
 
     const poll = async () => {
       try {
-        const response = await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}`, {
+        const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
           headers: { "X-Access-Token": token },
         });
         if (!response.ok) {
@@ -242,7 +497,7 @@ export default function Home() {
     setAuthError("");
     setAuthLoading(true);
     try {
-      const response = await fetch(`${API_BASE}/api/auth/verify`, {
+      const response = await fetch("/api/auth/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code: accessCode }),
@@ -285,9 +540,17 @@ export default function Home() {
     formData.append("shape", shape);
     formData.append("length", String(length));
     formData.append("top", String(top));
+    if (facecamEnabled && shape === "vertical") {
+      formData.append(
+        "facecam",
+        [facecamRect.x, facecamRect.y, facecamRect.w, facecamRect.h]
+          .map((coordinate) => coordinate.toFixed(5))
+          .join(","),
+      );
+    }
 
     try {
-      const response = await fetch(`${API_BASE}/api/jobs`, {
+      const response = await fetch("/api/jobs", {
         method: "POST",
         headers: { "X-Access-Token": token },
         body: formData,
@@ -466,7 +729,7 @@ export default function Home() {
                   ["square", "1:1", "Square"],
                   ["horizontal", "16:9", "Horizontal"],
                 ] as const).map(([value, ratio, label]) => (
-                  <button className={`rounded-xl border px-2 py-3 text-center transition ${shape === value ? "border-[#9af25c]/60 bg-[#9af25c]/10 text-white" : "border-line bg-[#0b0d12] text-slate-400 hover:border-slate-600"}`} key={value} onClick={() => setShape(value)} type="button">
+                  <button className={`rounded-xl border px-2 py-3 text-center transition ${shape === value ? "border-[#9af25c]/60 bg-[#9af25c]/10 text-white" : "border-line bg-[#0b0d12] text-slate-400 hover:border-slate-600"}`} key={value} onClick={() => { setShape(value); if (value !== "vertical") setFacecamEnabled(false); }} type="button">
                     <span className="block text-xs font-bold">{ratio}</span><span className="mt-1 block text-[10px]">{label}</span>
                   </button>
                 ))}
@@ -489,10 +752,14 @@ export default function Home() {
               <div className="mt-1 flex justify-between text-[10px] text-slate-600"><span>1 clip</span><span>10 clips</span></div>
             </div>
             <div className="space-y-3 border-t border-line pt-4">
-              <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-slate-500">Coming in Milestone 2</p>
-              <ComingSoon description="Choose a camera region and keep it in frame." title="Facecam box">
-                <div className="flex items-center justify-between rounded-xl border border-line bg-[#11141c] p-3 text-xs text-slate-500"><span>Auto-detect facecam</span><span className="h-5 w-9 rounded-full bg-slate-800" /></div>
-              </ComingSoon>
+              <FacecamBoxSettings
+                enabled={facecamEnabled}
+                file={file}
+                onEnabledChange={setFacecamEnabled}
+                onRectChange={setFacecamRect}
+                rect={facecamRect}
+                shape={shape}
+              />
               <ComingSoon description="Burn in captions with your own style." title="Auto-captions">
                 <div className="grid grid-cols-2 gap-2">
                   <input aria-label="Caption font size" className="w-full rounded-lg border border-line bg-[#0b0d12] px-2 py-2 text-xs text-slate-500" disabled placeholder="Font size" />
