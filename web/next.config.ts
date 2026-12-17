@@ -1,6 +1,10 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  experimental: {
+    middlewareClientMaxBodySize: "2gb",
+    proxyTimeout: 10 * 60 * 1000,
+  },
   async rewrites() {
     return [
       {

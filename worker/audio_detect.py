@@ -15,7 +15,12 @@ import numpy as np
 
 @dataclass(frozen=True)
 class AudioMoment:
-    """A detected high-energy interval with a normalized loudness score."""
+    """A detected high-energy interval.
+
+    ``score`` is how far the loudest part of the interval rose above the sound
+    just before it, scaled to [0, 1]. Constant loud sound (music, a noisy lobby)
+    scores near 0, and a sudden burst over quiet sound scores high.
+    """
 
     start: float
     end: float
@@ -58,17 +63,24 @@ def detect_loud_moments(
     spike_db: float = 8.0,
     window_seconds: float = 0.5,
     merge_gap_seconds: float = 1.0,
+    lift_full_db: float = 40.0,
 ) -> list[AudioMoment]:
     """Find sustained loud windows and sudden energy jumps.
 
     Loudness is mapped from dBFS into [0, 1]. A moment is selected if its
     normalized level crosses ``threshold`` or it jumps above the recent
     5-second median by ``spike_db``.
+
+    Each moment's score is its biggest jump above that recent median, divided by
+    ``lift_full_db`` and capped at 1. Unlike absolute loudness this does not
+    saturate, so loud moments keep a meaningful order.
     """
     if not 0 <= threshold <= 1:
         raise ValueError("threshold must be between 0 and 1")
     if spike_db < 0 or window_seconds <= 0 or merge_gap_seconds < 0:
         raise ValueError("spike_db and merge_gap_seconds must be non-negative; window_seconds must be positive")
+    if lift_full_db <= 0:
+        raise ValueError("lift_full_db must be positive")
 
     with wave.open(str(audio_path), "rb") as wav_file:
         if wav_file.getsampwidth() != 2:
@@ -94,12 +106,14 @@ def detect_loud_moments(
         decibels.append(20.0 * np.log10(max(rms, 1e-10)))
 
     scores = [min(1.0, max(0.0, (level + 60.0) / 50.0)) for level in decibels]
+    lifts = [0.0] * len(decibels)  # dB above the median of the previous 10 windows
     active: list[bool] = []
     for index, level in enumerate(decibels):
         is_spike = False
         if index:
             baseline = float(np.median(decibels[max(0, index - 10) : index]))
-            is_spike = level - baseline >= spike_db and scores[index] >= 0.25
+            lifts[index] = max(0.0, level - baseline)
+            is_spike = lifts[index] >= spike_db and scores[index] >= 0.25
         active.append(scores[index] >= threshold or is_spike)
 
     moments: list[AudioMoment] = []
@@ -109,7 +123,8 @@ def detect_loud_moments(
     def save_group(first: int, last: int) -> None:
         start = first * window_frames / sample_rate
         end = min(total_duration, (last + 1) * window_frames / sample_rate)
-        moments.append(AudioMoment(start, end, max(scores[first : last + 1])))
+        peak_lift = max(lifts[first : last + 1])
+        moments.append(AudioMoment(start, end, min(1.0, peak_lift / lift_full_db)))
 
     for index, is_active in enumerate(active):
         if not is_active:

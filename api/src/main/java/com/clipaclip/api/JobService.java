@@ -22,7 +22,7 @@ import java.util.UUID;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import org.springframework.beans.factory.annotation.Qualifier;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.lang.NonNull;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -150,7 +150,7 @@ public class JobService {
         return job.clips.get(clipIndex);
     }
 
-    public Path getClipPath(String jobId, String filename) {
+    public @NonNull Path getClipPath(String jobId, String filename) {
         JobState job = findJob(jobId);
         if (job.status != JobStatus.DONE) {
             throw new NoSuchElementException("The job has no completed clips.");
