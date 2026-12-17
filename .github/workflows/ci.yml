@@ -1,0 +1,21 @@
+name: Python worker tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  worker-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: python -m pip install numpy
+      - name: Run worker tests
+        run: python -m unittest worker.test_audio_detect worker.test_worker worker.test_evaluate
