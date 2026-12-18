@@ -16,3 +16,4 @@ __pycache__/
 *.mkv
 *.wav
 .env
+data/access_codes.json

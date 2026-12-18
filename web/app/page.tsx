@@ -306,6 +306,16 @@ async function responseError(response: Response): Promise<string> {
   }
 }
 
+async function authenticatedFetch(
+  input: RequestInfo | URL,
+  init: RequestInit,
+  onUnauthorized: () => void,
+): Promise<Response> {
+  const response = await fetch(input, init);
+  if (response.status === 401) onUnauthorized();
+  return response;
+}
+
 function formatTime(seconds: number): string {
   const wholeSeconds = Math.max(0, Math.floor(seconds));
   const minutes = Math.floor(wholeSeconds / 60);
@@ -313,12 +323,13 @@ function formatTime(seconds: number): string {
   return `${minutes}:${remainder.toString().padStart(2, "0")}`;
 }
 
-function ClipCard({ clip, jobId, index, token, onClipUpdated }: {
+function ClipCard({ clip, jobId, index, token, onClipUpdated, onSessionExpired }: {
   clip: Clip;
   jobId: string;
   index: number;
   token: string;
   onClipUpdated: (clip: Clip) => void;
+  onSessionExpired: () => void;
 }) {
   const [loadError, setLoadError] = useState("");
   const [editing, setEditing] = useState(false);
@@ -335,7 +346,7 @@ function ClipCard({ clip, jobId, index, token, onClipUpdated }: {
     setSaving(true);
     setEditError("");
     try {
-      const response = await fetch(
+      const response = await authenticatedFetch(
         `/api/jobs/${encodeURIComponent(jobId)}/clips/${index}/rerender`,
         {
           method: "POST",
@@ -346,7 +357,9 @@ function ClipCard({ clip, jobId, index, token, onClipUpdated }: {
             transcript,
           }),
         },
+        onSessionExpired,
       );
+      if (response.status === 401) return;
       if (!response.ok) throw new Error(await responseError(response));
       const updated = await response.json() as Clip;
       onClipUpdated(updated);
@@ -498,6 +511,17 @@ export default function Home() {
   const fileInput = useRef<HTMLInputElement>(null);
   const fontInput = useRef<HTMLInputElement>(null);
 
+  const handleSessionExpired = useCallback(() => {
+    window.localStorage.removeItem("clipaclip-token");
+    setToken("");
+    setJob(null);
+    setJobId("");
+    setAuthError("Session expired — please unlock studio again.");
+    setUploadError("");
+    setPollError("");
+    setLogoutError("");
+  }, []);
+
   useEffect(() => {
     setToken(window.localStorage.getItem("clipaclip-token") ?? "");
     setReady(true);
@@ -510,15 +534,12 @@ export default function Home() {
 
     const poll = async () => {
       try {
-        const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
-          headers: { "X-Access-Token": token },
-        });
-        if (response.status === 401) {
-          window.localStorage.removeItem("clipaclip-token");
-          setToken("");
-          setJobId("");
-          return;
-        }
+        const response = await authenticatedFetch(
+          `/api/jobs/${encodeURIComponent(jobId)}`,
+          { headers: { "X-Access-Token": token } },
+          handleSessionExpired,
+        );
+        if (response.status === 401) return;
         if (!response.ok) {
           throw new Error(await responseError(response));
         }
@@ -541,7 +562,7 @@ export default function Home() {
       cancelled = true;
       if (timeout) window.clearTimeout(timeout);
     };
-  }, [jobId, token]);
+  }, [handleSessionExpired, jobId, token]);
 
   const chooseFile = useCallback((candidate: File | undefined) => {
     if (!candidate) return;
@@ -615,10 +636,15 @@ export default function Home() {
   const logout = async () => {
     setLogoutError("");
     try {
-      const response = await fetch("/api/auth/logout", {
-        method: "POST",
-        headers: { "X-Access-Token": token },
-      });
+      const response = await authenticatedFetch(
+        "/api/auth/logout",
+        {
+          method: "POST",
+          headers: { "X-Access-Token": token },
+        },
+        handleSessionExpired,
+      );
+      if (response.status === 401) return;
       if (!response.ok) {
         throw new Error(await responseError(response));
       }
@@ -675,11 +701,16 @@ export default function Home() {
     if (manualMode) formData.append("manualTimes", manualTimes);
 
     try {
-      const response = await fetch("/api/jobs", {
-        method: "POST",
-        headers: { "X-Access-Token": token },
-        body: formData,
-      });
+      const response = await authenticatedFetch(
+        "/api/jobs",
+        {
+          method: "POST",
+          headers: { "X-Access-Token": token },
+          body: formData,
+        },
+        handleSessionExpired,
+      );
+      if (response.status === 401) return;
       if (!response.ok) {
         throw new Error(await responseError(response));
       }
@@ -1055,6 +1086,7 @@ export default function Home() {
                           ? { ...current, clips: current.clips.map((item, clipIndex) => clipIndex === index ? updatedClip : item) }
                           : current);
                       }}
+                      onSessionExpired={handleSessionExpired}
                       token={token}
                     />
                   ))}

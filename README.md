@@ -1,89 +1,39 @@
 # clipAclip
 
-clipAclip turns long gaming recordings into short, reviewable clips so creators
-can quickly find and publish their best moments.
+clipAclip is a local-first highlight clipper for raw gaming VODs. A long
+recording can contain hours of quiet gameplay and only a few moments worth
+sharing; finding them by scrubbing manually is slow and easy to get wrong.
+clipAclip analyzes audio and speech, ranks likely highlights, and turns them
+into reviewable clips without sending recordings to a hosted processing service.
 
-## MVP scope
+## Architecture and pipeline
 
-- Upload a long-form gameplay recording.
-- Detect likely highlights using audio energy spikes and English/Hinglish
-  gaming-reaction speech.
-- Review the detected clips before publishing.
-- Export clips in vertical 9:16, square 1:1, or horizontal 16:9 formats.
-- Burn in word-highlighted captions with custom font and color controls.
-- Detect facecam placement, tune audio, or provide manual clip timestamps.
-- Quick-edit clip bounds and transcript text, then re-render just that clip.
+The Next.js 15 Web Studio sends recordings and clip settings to the Spring Boot
+3 API. The API runs the local Python worker, which analyzes and renders clips.
+Job state is held in memory; uploads and generated files stay on the local
+machine.
 
-The Creator Studio connects a Spring Boot API to the local Python worker.
-Processing is local, and job status is held in memory.
-
-## Architecture
-
-```text
-Creator
-  |
-  v
-Next.js + TypeScript
-  |
-  v
-Spring Boot API
-  |
-  v
-Python worker
-  |-- FFmpeg audio extraction and clip rendering
-  |-- loud-moment detection (NumPy)
-  |-- speech transcription and reaction scoring (faster-whisper)
-  |
-  v
-Ranked clips + output/metadata.json
+```mermaid
+flowchart LR
+    Web["Next.js 15 Web Studio"] --> API["Spring Boot 3 API"]
+    API --> Worker["Python / FFmpeg Worker"]
+    subgraph Pipeline["Local clip pipeline"]
+        Audio["Extract audio"] --> Peaks["Detect audio peaks"]
+        Peaks --> Transcribe["Transcribe speech"]
+        Transcribe --> Rank["Rank and merge moments"]
+        Rank --> Render["Cut clips, captions, and facecam"]
+        Render --> Metadata["metadata.json"]
+    end
+    Worker --> Audio
 ```
 
-The Creator Studio uploads recordings to the local API, which runs the worker
-and serves the resulting ranked clips for review and download.
+## Run locally
 
-## Run the application
+Local development needs Java 17+, Node.js 18.18+, npm, Python 3.10+, and
+FFmpeg on `PATH`. No PostgreSQL, Redis, cloud storage, or other external
+service is required. PostgreSQL and Redis are deferred until public launch.
 
-Requirements: Java 17+, Node.js 18.18+, npm, Python with
-`worker/requirements.txt` installed in `.venv`, and FFmpeg on `PATH`. No
-database, cache, cloud storage, or other service is required for local use.
-
-In the first PowerShell terminal, from the repository root:
-
-```powershell
-Set-Location api
-.\mvnw.cmd spring-boot:run
-```
-
-In a second terminal:
-
-```powershell
-Set-Location web
-npm install
-npm run dev
-```
-
-Open `http://localhost:3000`. The default access code is `CLIP2026`; set
-`CLIPACLIP_ACCESS_CODE` in the API environment to change it. Uploaded files and
-rendered clips are stored under the Git-ignored `uploads/` directory.
-
-To expose the Creator Studio through a Cloudflare Quick Tunnel, start this in
-another terminal:
-
-```powershell
-cloudflared tunnel --url http://localhost:3000
-```
-
-Open the public URL printed by `cloudflared`; the Next.js server continues to
-proxy `/api` requests to the local API.
-
-## Run the worker
-
-Requirements: Python 3.10+, FFmpeg available on `PATH`, and enough disk space
-for the source recording and rendered clips. The default `base` transcription
-model runs on CPU; its first run downloads the model.
-Optional facecam detection uses OpenCV, installed from the worker requirements.
-
-From the repository root in PowerShell:
+Create the worker environment once, from the repository root:
 
 ```powershell
 py -m venv .venv
@@ -91,50 +41,74 @@ py -m venv .venv
 python -m pip install -r worker/requirements.txt
 ```
 
-If PowerShell blocks environment activation, run
-`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, then activate again.
-
-Place a recording in `samples/` and run:
+In the first PowerShell terminal, set a private access code and start the API:
 
 ```powershell
-python worker/pipeline.py samples/match1.mp4 --shape vertical --length 30 --top 10
+$env:CLIPACLIP_ACCESS_CODE = "<choose-a-private-access-code>"
+Set-Location api
+.\mvnw.cmd spring-boot:run
 ```
 
-Supported shapes are `vertical`, `square`, and `horizontal`; supported lengths
-are 15, 30, and 60 seconds. The worker writes rendered MP4 clips and
-`output/metadata.json`. Both local recording and output directories are ignored
-by Git.
-
-To cut manually selected timestamps instead of running highlight detection,
-create a text file with one `start duration` entry per line (`mm:ss` or
-`hh:mm:ss`) and run:
+In a second terminal, start the Web Studio:
 
 ```powershell
-python worker/cut_clips.py samples/match1.mp4 samples/match1_times.txt --shape vertical
+Set-Location web
+npm install
+npm run dev
 ```
 
-Run the dependency-light worker tests from the repository root with:
+Open `http://localhost:3000`.
+
+Never commit the access code or expose the development default. If you choose
+to expose the studio through a `cloudflared` tunnel, set the private
+`CLIPACLIP_ACCESS_CODE` first, restart the API with that environment value,
+and only then start the tunnel:
 
 ```powershell
-python -m unittest worker.test_worker
+cloudflared tunnel --url http://localhost:3000
 ```
+
+## Worker CLI and evaluation
+
+Place a recording you are permitted to process in `samples/`. The command-line
+worker can inspect audio, produce ranked clips, and compare its output with
+hand-marked answer-key CSV files:
+
+```powershell
+python worker/inspect_audio.py "samples/your-recording.mp4"
+python worker/pipeline.py "samples/your-recording.mp4" --shape vertical --length 30 --top 10
+python worker/evaluate.py --metadata output/metadata.json --key data/answer_key
+```
+
+`pipeline.py` supports `vertical`, `square`, and `horizontal` output, 15-, 30-,
+or 60-second clips, and optional captions and facecam settings. The default
+transcription model runs on CPU and is downloaded the first time it is needed.
+`evaluate.py` compares generated clip windows with the CSV answer key; add only
+verified, hand-marked moments to that key. The worker tests can be run from the
+repository root with:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest worker.test_audio_detect worker.test_worker worker.test_evaluate
+```
+
+Uploaded recordings and generated clips are stored locally under `uploads/`;
+CLI output defaults to `output/`. These runtime data directories and source
+recordings are excluded from Git.
 
 ## Optional Docker deployment
 
-Docker is an optional deployment path; the local Maven and npm commands above
-remain independent. Build and start both application containers with:
+Docker is an optional deployment path; local Maven and npm startup above remain
+independent. Build and start both application containers with:
 
 ```powershell
 docker compose up --build
 ```
 
-Open `http://localhost:3000`. Compose persists uploaded jobs and downloaded
-transcription models in local Docker volumes. Set `CLIPACLIP_ACCESS_CODE` and
-optionally `CLIPACLIP_JOB_RETENTION_HOURS` in the environment before starting
-Compose to customize the access code and automatic job-folder retention.
+Set `CLIPACLIP_ACCESS_CODE` before starting a deployment and optionally set
+`CLIPACLIP_JOB_RETENTION_HOURS` to customize access and automatic job-folder
+retention. The API health endpoint is `http://localhost:8080/api/health`.
+Expired job folders are removed every hour; the default retention is 24 hours.
 
-The API health endpoint is `http://localhost:8080/api/health`. Expired job
-folders are removed every hour; the default retention is 24 hours. Uploads
-require confirmation that you own or may process the footage. Review the
-[Terms of Use](web/app/terms/page.tsx) and [Privacy Policy](web/app/privacy/page.tsx)
+Uploads require confirmation that you own or may process the footage. Review
+the [Terms of Use](web/app/terms/page.tsx) and [Privacy Policy](web/app/privacy/page.tsx)
 and provide deployment-specific terms before operating the service for others.
