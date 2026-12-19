@@ -17,7 +17,7 @@ public class JobCleanupScheduler {
 
     public JobCleanupScheduler(
             JobService jobService,
-            @Value("${clipaclip.cleanup.retention-hours:24}") long retentionHours) {
+            @Value("${clipaclip.cleanup.retention-hours:72}") long retentionHours) {
         if (retentionHours < 1) {
             throw new IllegalArgumentException("Job cleanup retention must be at least one hour.");
         }

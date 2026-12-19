@@ -8,14 +8,20 @@ type Clip = {
   start_seconds: number;
   end_seconds: number;
   score: number;
+  audio_score?: number;
+  speech_score?: number;
   transcript: string;
+  kept?: boolean | null;
+  reviewNote?: string;
 };
 
 type Job = {
   jobId: string;
   status: "QUEUED" | "PROCESSING" | "DONE" | "FAILED";
+  stage: "UPLOADED" | "QUEUED" | "ANALYSING" | "RANKING" | "RENDERING" | "REVIEW" | "FAILED";
   error?: string | null;
   clips: Clip[];
+  expiresAt: string;
 };
 
 type Shape = "vertical" | "square" | "horizontal";
@@ -323,6 +329,34 @@ function formatTime(seconds: number): string {
   return `${minutes}:${remainder.toString().padStart(2, "0")}`;
 }
 
+function clipReason(clip: Clip): string {
+  const audioCue = (clip.audio_score ?? 0) >= 0.3;
+  const reactionWords = /\b(ace|clutch|no way|let'?s go|oh my|insane|what a|nice|wow|bhai|kya)\b/i
+    .test(clip.transcript);
+  const speechCue = (clip.speech_score ?? 0) >= 0.3 || reactionWords;
+  if (audioCue && speechCue) return "Loud spike + Reaction words";
+  if (audioCue) return "Loud spike";
+  if (speechCue) return "Reaction words";
+  return "Strong overall moment";
+}
+
+function formatRetention(expiresAt: string, now: number): string {
+  const remaining = Math.max(0, new Date(expiresAt).getTime() - now);
+  const totalHours = Math.floor(remaining / 3_600_000);
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  return `Files auto-delete in ${days}d ${hours}h`;
+}
+
+const REVIEW_STAGES = [
+  ["UPLOADED", "Uploaded"],
+  ["QUEUED", "Queued"],
+  ["ANALYSING", "Analysing"],
+  ["RANKING", "Ranking"],
+  ["RENDERING", "Rendering"],
+  ["REVIEW", "Review"],
+] as const;
+
 function ClipCard({ clip, jobId, index, token, onClipUpdated, onSessionExpired }: {
   clip: Clip;
   jobId: string;
@@ -338,8 +372,58 @@ function ClipCard({ clip, jobId, index, token, onClipUpdated, onSessionExpired }
   const [transcript, setTranscript] = useState(clip.transcript);
   const [saving, setSaving] = useState(false);
   const [editError, setEditError] = useState("");
+  const [reviewNote, setReviewNote] = useState(clip.reviewNote ?? "");
+  const [reviewSaving, setReviewSaving] = useState(false);
+  const [reviewError, setReviewError] = useState("");
+  const [downloadError, setDownloadError] = useState("");
   const filename = clip.file.split(/[\\/]/).pop() || `clip-${index + 1}.mp4`;
   const mediaEndpoint = `/api/jobs/${encodeURIComponent(jobId)}/clips/${encodeURIComponent(filename)}`;
+
+  useEffect(() => setReviewNote(clip.reviewNote ?? ""), [clip.reviewNote]);
+
+  const updateReview = async (kept: boolean) => {
+    setReviewSaving(true);
+    setReviewError("");
+    try {
+      const response = await authenticatedFetch(
+        `/api/jobs/${encodeURIComponent(jobId)}/clips/${index}/review`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Access-Token": token },
+          body: JSON.stringify({ kept, note: kept ? "" : reviewNote }),
+        },
+        onSessionExpired,
+      );
+      if (response.status === 401) return;
+      if (!response.ok) throw new Error(await responseError(response));
+      onClipUpdated(await response.json() as Clip);
+    } catch (error) {
+      setReviewError(error instanceof Error ? error.message : "Could not save this review.");
+    } finally {
+      setReviewSaving(false);
+    }
+  };
+
+  const downloadClip = async () => {
+    setDownloadError("");
+    try {
+      const response = await authenticatedFetch(
+        mediaEndpoint,
+        { headers: { "X-Access-Token": token } },
+        onSessionExpired,
+      );
+      if (response.status === 401) return;
+      if (!response.ok) throw new Error(await responseError(response));
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      setDownloadError(error instanceof Error ? error.message : "Could not download this clip.");
+    }
+  };
 
   const rerender = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -377,7 +461,14 @@ function ClipCard({ clip, jobId, index, token, onClipUpdated, onSessionExpired }
         <video
           className="h-full w-full object-contain"
           controls
-          onError={() => setLoadError("Could not load clip preview.")}
+          onError={() => {
+            void authenticatedFetch(
+              `/api/jobs/${encodeURIComponent(jobId)}`,
+              { headers: { "X-Access-Token": token } },
+              onSessionExpired,
+            ).then(() => setLoadError("Could not load clip preview."))
+              .catch(() => setLoadError("Could not load clip preview."));
+          }}
           preload="metadata"
           src={mediaEndpoint}
         >
@@ -401,16 +492,54 @@ function ClipCard({ clip, jobId, index, token, onClipUpdated, onSessionExpired }
             {Math.round(clip.score * 100)} score
           </span>
         </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded-full border border-[#9af25c]/25 bg-[#9af25c]/10 px-2.5 py-1 text-[11px] font-semibold text-[#b8ff84]">
+            Rank #{index + 1}
+          </span>
+          <span className="rounded-full border border-line bg-[#0b0d12] px-2.5 py-1 text-[11px] text-slate-300">
+            {clipReason(clip)}
+          </span>
+        </div>
         <p className="min-h-10 text-sm leading-5 text-slate-300">
           {clip.transcript || <span className="text-slate-500">No transcript detected</span>}
         </p>
-        <a
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            className={`rounded-xl border px-3 py-2 text-sm font-semibold transition disabled:opacity-50 ${clip.kept === true ? "border-[#9af25c]/50 bg-[#9af25c]/10 text-[#b8ff84]" : "border-line text-slate-300 hover:border-slate-500"}`}
+            disabled={reviewSaving}
+            onClick={() => void updateReview(true)}
+            type="button"
+          >
+            Keep
+          </button>
+          <button
+            className={`rounded-xl border px-3 py-2 text-sm font-semibold transition disabled:opacity-50 ${clip.kept === false ? "border-rose-500/40 bg-rose-500/10 text-rose-200" : "border-line text-slate-300 hover:border-slate-500"}`}
+            disabled={reviewSaving}
+            onClick={() => void updateReview(false)}
+            type="button"
+          >
+            Reject
+          </button>
+        </div>
+        <label className="block text-[11px] text-slate-500">
+          Optional rejection note
+          <input
+            className="mt-1 w-full rounded-lg border border-line bg-[#0b0d12] px-3 py-2 text-xs text-slate-200 placeholder:text-slate-600"
+            maxLength={80}
+            onChange={(event) => setReviewNote(event.target.value)}
+            placeholder="Boring, Bad cut, Wrong moment…"
+            value={reviewNote}
+          />
+        </label>
+        {reviewError && <p className="text-xs text-rose-300" role="alert">{reviewError}</p>}
+        <button
           className="block w-full rounded-xl bg-[#9af25c] px-4 py-2.5 text-center text-sm font-bold text-[#11180d] transition hover:bg-[#b2ff7e]"
-          download={filename}
-          href={mediaEndpoint}
+          onClick={() => void downloadClip()}
+          type="button"
         >
           Download MP4
-        </a>
+        </button>
+        {downloadError && <p className="text-xs text-rose-300" role="alert">{downloadError}</p>}
         <button
           className="w-full rounded-xl border border-line px-4 py-2.5 text-sm font-semibold text-slate-200 transition hover:border-slate-500 hover:text-white"
           onClick={() => {
@@ -508,11 +637,19 @@ export default function Home() {
   const [jobId, setJobId] = useState("");
   const [job, setJob] = useState<Job | null>(null);
   const [pollError, setPollError] = useState("");
+  const [pollRevision, setPollRevision] = useState(0);
+  const [showKeptOnly, setShowKeptOnly] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [jobActionError, setJobActionError] = useState("");
+  const [zipDownloading, setZipDownloading] = useState(false);
+  const [zipError, setZipError] = useState("");
+  const [now, setNow] = useState(0);
   const fileInput = useRef<HTMLInputElement>(null);
   const fontInput = useRef<HTMLInputElement>(null);
 
   const handleSessionExpired = useCallback(() => {
     window.localStorage.removeItem("clipaclip-token");
+    window.localStorage.removeItem("clipaclip-job-id");
     setToken("");
     setJob(null);
     setJobId("");
@@ -524,7 +661,14 @@ export default function Home() {
 
   useEffect(() => {
     setToken(window.localStorage.getItem("clipaclip-token") ?? "");
+    setJobId(window.localStorage.getItem("clipaclip-job-id") ?? "");
+    setNow(Date.now());
     setReady(true);
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
   }, []);
 
   useEffect(() => {
@@ -562,7 +706,7 @@ export default function Home() {
       cancelled = true;
       if (timeout) window.clearTimeout(timeout);
     };
-  }, [handleSessionExpired, jobId, token]);
+  }, [handleSessionExpired, jobId, pollRevision, token]);
 
   const chooseFile = useCallback((candidate: File | undefined) => {
     if (!candidate) return;
@@ -653,9 +797,57 @@ export default function Home() {
       return;
     }
     window.localStorage.removeItem("clipaclip-token");
+    window.localStorage.removeItem("clipaclip-job-id");
     setToken("");
     setJob(null);
     setJobId("");
+  };
+
+  const retryJob = async () => {
+    if (!jobId) return;
+    setRetrying(true);
+    setJobActionError("");
+    try {
+      const response = await authenticatedFetch(
+        `/api/jobs/${encodeURIComponent(jobId)}/retry`,
+        { method: "POST", headers: { "X-Access-Token": token } },
+        handleSessionExpired,
+      );
+      if (response.status === 401) return;
+      if (!response.ok) throw new Error(await responseError(response));
+      setJob(await response.json() as Job);
+      setPollError("");
+      setPollRevision((value) => value + 1);
+    } catch (error) {
+      setJobActionError(error instanceof Error ? error.message : "Could not retry this job.");
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  const downloadZip = async () => {
+    if (!job) return;
+    setZipDownloading(true);
+    setZipError("");
+    try {
+      const response = await authenticatedFetch(
+        `/api/jobs/${encodeURIComponent(job.jobId)}/export-zip`,
+        { headers: { "X-Access-Token": token } },
+        handleSessionExpired,
+      );
+      if (response.status === 401) return;
+      if (!response.ok) throw new Error(await responseError(response));
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `clipAclip-${job.jobId}-kept-clips.zip`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      setZipError(error instanceof Error ? error.message : "Could not download the clip archive.");
+    } finally {
+      setZipDownloading(false);
+    }
   };
 
   const submitUpload = async (event: FormEvent<HTMLFormElement>) => {
@@ -674,6 +866,7 @@ export default function Home() {
     setPollError("");
     setJob(null);
     setJobId("");
+    window.localStorage.removeItem("clipaclip-job-id");
 
     const formData = new FormData();
     formData.append("file", file);
@@ -717,6 +910,7 @@ export default function Home() {
       const result = await response.json() as Job;
       setJob(result);
       setJobId(result.jobId);
+      window.localStorage.setItem("clipaclip-job-id", result.jobId);
     } catch (error) {
       setUploadError(error instanceof Error ? error.message : "Upload failed. Please try again.");
     } finally {
@@ -1065,17 +1259,87 @@ export default function Home() {
                 <p className="text-xs font-bold uppercase tracking-[0.2em] text-[#9af25c]">Processing & results</p>
                 <h2 className="mt-2 text-2xl font-semibold text-white">Your clip session</h2>
               </div>
-              {job && <span className={`w-fit rounded-full border px-3 py-1.5 text-xs font-semibold ${job.status === "DONE" ? "border-[#9af25c]/30 bg-[#9af25c]/10 text-[#b8ff84]" : job.status === "FAILED" ? "border-rose-500/30 bg-rose-500/10 text-rose-300" : "border-line bg-[#11141c] text-slate-300"}`}>{job.status}</span>}
+              {job && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={`rounded-full border px-3 py-1.5 text-xs font-semibold ${job.status === "DONE" ? "border-[#9af25c]/30 bg-[#9af25c]/10 text-[#b8ff84]" : job.status === "FAILED" ? "border-rose-500/30 bg-rose-500/10 text-rose-300" : "border-line bg-[#11141c] text-slate-300"}`}>
+                    {job.status === "FAILED" ? "Failed" : REVIEW_STAGES.find(([stage]) => stage === job.stage)?.[1] ?? "Queued"}
+                  </span>
+                  {job.status === "DONE" && now > 0 && (
+                    <span className="rounded-full border border-line bg-[#11141c] px-3 py-1.5 text-xs text-slate-400">
+                      {formatRetention(job.expiresAt, now)}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
             {uploading && <p className="rounded-xl border border-line bg-[#11141c] p-4 text-sm text-slate-300">Uploading your recording…</p>}
             {pollError && <p className="mb-4 rounded-xl border border-rose-500/30 bg-rose-500/5 p-4 text-sm text-rose-300" role="alert">{pollError} Retrying status check…</p>}
-            {job?.status === "QUEUED" && <p className="rounded-xl border border-line bg-[#11141c] p-4 text-sm text-slate-300">Your recording is queued for processing.</p>}
-            {job?.status === "PROCESSING" && <p className="flex items-center gap-3 rounded-xl border border-line bg-[#11141c] p-4 text-sm text-slate-300"><span className="h-4 w-4 animate-spin rounded-full border-2 border-slate-700 border-t-[#9af25c]" />Listening for big moments and ranking your clips…</p>}
-            {job?.status === "FAILED" && <p className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-4 text-sm text-rose-300" role="alert">{job.error || "The worker could not process this recording."}</p>}
+            {job && job.status !== "FAILED" && (
+              <ol className="mb-5 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6" aria-label="Job progress">
+                {REVIEW_STAGES.map(([stage, label], index) => {
+                  const currentIndex = REVIEW_STAGES.findIndex(([current]) => current === job.stage);
+                  const complete = job.status === "DONE" || index < currentIndex;
+                  const active = job.status !== "DONE" && index === currentIndex;
+                  return (
+                    <li
+                      className={`rounded-xl border px-3 py-2 text-xs ${complete ? "border-[#9af25c]/30 bg-[#9af25c]/5 text-[#b8ff84]" : active ? "border-[#9af25c]/60 bg-[#9af25c]/10 text-white" : "border-line bg-[#11141c] text-slate-600"}`}
+                      key={stage}
+                      aria-current={active ? "step" : undefined}
+                    >
+                      <span className="mr-1.5">{complete ? "✓" : `${index + 1}.`}</span>{label}
+                    </li>
+                  );
+                })}
+              </ol>
+            )}
+            {job?.status === "FAILED" && (
+              <div className="mb-4 rounded-xl border border-rose-500/30 bg-rose-500/5 p-4">
+                <p className="text-sm text-rose-200" role="alert">{job.error || "We couldn't process this video. Check that it plays locally, then retry."}</p>
+                <button
+                  className="mt-3 rounded-lg bg-[#9af25c] px-4 py-2 text-sm font-bold text-[#11180d] disabled:cursor-wait disabled:opacity-60"
+                  disabled={retrying}
+                  onClick={() => void retryJob()}
+                  type="button"
+                >
+                  {retrying ? "Retrying…" : "Retry"}
+                </button>
+                {jobActionError && <p className="mt-2 text-xs text-rose-300" role="alert">{jobActionError}</p>}
+              </div>
+            )}
             {job?.status === "DONE" && (
               job.clips.length > 0 ? (
-                <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-                  {job.clips.map((clip, index) => (
+                <>
+                  <div className="mb-4 flex flex-col gap-3 rounded-2xl border border-line bg-[#11141c] p-4 sm:flex-row sm:items-center sm:justify-between">
+                    <div>
+                      <p className="text-sm font-semibold text-white">
+                        Kept {job.clips.filter((clip) => clip.kept === true).length} / {job.clips.length}
+                      </p>
+                      <p className="mt-1 text-xs text-slate-500">Choose what to keep before exporting your review set.</p>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        className={`rounded-lg border px-3 py-2 text-xs font-semibold ${showKeptOnly ? "border-[#9af25c]/50 bg-[#9af25c]/10 text-[#b8ff84]" : "border-line text-slate-300 hover:border-slate-500"}`}
+                        onClick={() => setShowKeptOnly(!showKeptOnly)}
+                        type="button"
+                      >
+                        {showKeptOnly ? "Show all clips" : "Filter to Kept"}
+                      </button>
+                      <button
+                        className="rounded-lg bg-[#9af25c] px-3 py-2 text-xs font-bold text-[#11180d] disabled:cursor-wait disabled:opacity-60"
+                        disabled={zipDownloading}
+                        onClick={() => void downloadZip()}
+                        type="button"
+                      >
+                        {zipDownloading ? "Preparing ZIP…" : "Download kept clips (.zip)"}
+                      </button>
+                    </div>
+                    {zipError && <p className="basis-full text-xs text-rose-300" role="alert">{zipError}</p>}
+                  </div>
+                  <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+                  {job.clips
+                    .map((clip, index) => ({ clip, index }))
+                    .filter(({ clip }) => !showKeptOnly || clip.kept === true)
+                    .map(({ clip, index }) => (
                     <ClipCard
                       clip={clip}
                       index={index}
@@ -1090,7 +1354,8 @@ export default function Home() {
                       token={token}
                     />
                   ))}
-                </div>
+                  </div>
+                </>
               ) : (
                 <div className="rounded-2xl border border-line bg-[#11141c] p-6 text-sm text-slate-400">Processing completed, but no highlight moments were detected. Try a longer recording or a different clip length.</div>
               )

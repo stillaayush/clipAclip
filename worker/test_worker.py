@@ -22,6 +22,7 @@ from worker.cut_clips import (
 )
 from worker.rank_and_merge import rank_and_merge
 from worker.transcribe import score_reaction, transcribe_audio
+from worker.pipeline import _set_stage
 
 
 class TimestampTests(unittest.TestCase):
@@ -38,6 +39,14 @@ class TimestampTests(unittest.TestCase):
                 read_times_file(times_file),
                 [("03:12", 20), ("11:45", 30), ("18:20", 15)],
             )
+
+
+class PipelineProgressTests(unittest.TestCase):
+    def test_writes_current_stage_for_the_api_to_poll(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            progress_file = Path(temp_dir) / "progress.txt"
+            _set_stage(argparse.Namespace(progress_file=progress_file), "RANKING")
+            self.assertEqual(progress_file.read_text(encoding="utf-8"), "RANKING")
 
 
 class ReactionScoringTests(unittest.TestCase):

@@ -13,6 +13,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -69,6 +70,34 @@ public class JobController {
         return jobService.getJob(jobId);
     }
 
+    @PostMapping("/api/jobs/{jobId}/retry")
+    public JobService.JobResponse retryJob(@PathVariable("jobId") String jobId) throws IOException {
+        return jobService.retryJob(jobId);
+    }
+
+    @PostMapping("/api/jobs/{jobId}/clips/{clipIndex}/review")
+    public Map<String, Object> reviewClip(
+            @PathVariable("jobId") String jobId,
+            @PathVariable("clipIndex") int clipIndex,
+            @RequestBody JobService.ClipReviewRequest request) throws IOException {
+        return jobService.updateClipReview(jobId, clipIndex, request);
+    }
+
+    @GetMapping("/api/jobs/{jobId}/export-zip")
+    public ResponseEntity<StreamingResponseBody> exportZip(@PathVariable("jobId") String jobId) {
+        var clips = jobService.getExportClipPaths(jobId);
+        StreamingResponseBody stream = output -> jobService.writeClipsZip(clips, output);
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("application/zip"))
+                .header(
+                        HttpHeaders.CONTENT_DISPOSITION,
+                        ContentDisposition.attachment()
+                                .filename("clipAclip-" + jobId + "-kept-clips.zip")
+                                .build()
+                                .toString())
+                .body(stream);
+    }
+
     @PostMapping("/api/jobs/{jobId}/clips/{clipIndex}/rerender")
     public ResponseEntity<?> rerenderClip(
             @PathVariable("jobId") String jobId,
@@ -111,7 +140,7 @@ public class JobController {
     @ExceptionHandler(IOException.class)
     public ResponseEntity<Map<String, String>> processingError(IOException exception) {
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of(
-                "error", exception.getMessage() == null ? "Could not process the request." : exception.getMessage()));
+                "error", "The studio couldn't complete that request. Check available disk space and try again."));
     }
 
     @ExceptionHandler(NoSuchElementException.class)

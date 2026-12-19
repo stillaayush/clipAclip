@@ -3,12 +3,16 @@ package com.clipaclip.api;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.CodeSource;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -21,7 +25,11 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.lang.NonNull;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
@@ -34,18 +42,30 @@ public class JobService {
             Set.of("Off", "Voice Boost", "Balanced Broadcast", "Bass Punch");
     private static final long MAX_VIDEO_BYTES = 2L * 1024 * 1024 * 1024;
     private static final long MAX_FONT_BYTES = 10L * 1024 * 1024;
+    private static final Duration WORKER_TIMEOUT = Duration.ofHours(3);
 
     private final ObjectMapper objectMapper;
     private final Executor jobExecutor;
     private final Path projectRoot;
+    private final Duration retention;
     private final Map<String, JobState> jobs = new java.util.concurrent.ConcurrentHashMap<>();
 
+    @Autowired
     public JobService(
             ObjectMapper objectMapper,
-            @Qualifier("jobExecutor") Executor jobExecutor) {
+            @Qualifier("jobExecutor") Executor jobExecutor,
+            @Value("${clipaclip.cleanup.retention-hours:72}") long retentionHours) {
+        if (retentionHours < 1) {
+            throw new IllegalArgumentException("Job cleanup retention must be at least one hour.");
+        }
         this.objectMapper = objectMapper;
         this.jobExecutor = jobExecutor;
+        this.retention = Duration.ofHours(retentionHours);
         this.projectRoot = locateProjectRoot();
+    }
+
+    public JobService(ObjectMapper objectMapper, Executor jobExecutor) {
+        this(objectMapper, jobExecutor, 72);
     }
 
     public JobResponse createJob(
@@ -97,7 +117,7 @@ public class JobService {
                 shape, length, top, facecam, autoFacecam, captions, captionSize,
                 captionColor, captionHighlightColor, fontPath, audioPreset,
                 normalizeAudio, manualTimesPath);
-        JobState job = new JobState(jobId, videoPath, settings);
+        JobState job = new JobState(jobId, videoPath, settings, retention);
         jobs.put(jobId, job);
         try {
             jobExecutor.execute(() -> processJob(job));
@@ -109,7 +129,59 @@ public class JobService {
     }
 
     public JobResponse getJob(String jobId) {
-        return findJob(jobId).toResponse();
+        JobState job = findJob(jobId);
+        return job.toResponse();
+    }
+
+    public Map<String, Object> updateClipReview(
+            String jobId, int clipIndex, ClipReviewRequest request) throws IOException {
+        JobState job = findJob(jobId);
+        if (job.status != JobStatus.DONE) {
+            throw new IllegalArgumentException("Wait for the job to finish before reviewing clips.");
+        }
+        if (clipIndex < 0 || clipIndex >= job.clips.size()) {
+            throw new NoSuchElementException("Clip not found.");
+        }
+        if (request == null) {
+            throw new IllegalArgumentException("Choose Keep or Reject for this clip.");
+        }
+        String note = request.note() == null ? "" : request.note().strip();
+        if (note.length() > 80) {
+            throw new IllegalArgumentException("Review notes must be 80 characters or fewer.");
+        }
+        ClipReview review = new ClipReview(request.kept(), request.kept() ? "" : note);
+        synchronized (job.reviews) {
+            job.reviews.put(clipIndex, review);
+            objectMapper.writeValue(job.reviewPath.toFile(), job.reviews);
+        }
+        return clipWithReview(job.clips.get(clipIndex), review);
+    }
+
+    public JobResponse retryJob(String jobId) throws IOException {
+        JobState job = findJob(jobId);
+        if (job.status != JobStatus.FAILED) {
+            throw new IllegalArgumentException("Only a failed job can be retried.");
+        }
+        if (!Files.isRegularFile(job.videoPath)) {
+            throw new NoSuchElementException(
+                    "The original video is no longer available. Upload it again to start a new job.");
+        }
+        Path outputDirectory = job.videoPath.getParent().resolve("output");
+        removeDirectoryContents(outputDirectory);
+        Files.deleteIfExists(job.progressPath);
+        Files.deleteIfExists(job.reviewPath);
+        job.reviews.clear();
+        job.clips = List.of();
+        job.error = null;
+        job.status = JobStatus.QUEUED;
+        job.stage = JobStage.QUEUED;
+        try {
+            jobExecutor.execute(() -> processJob(job));
+        } catch (RuntimeException exception) {
+            job.fail("The studio couldn't queue this retry. Please try again.");
+            throw new IOException("The studio couldn't queue this retry. Please try again.", exception);
+        }
+        return job.toResponse();
     }
 
     public Map<String, Object> rerenderClip(String jobId, int clipIndex, RerenderRequest request)
@@ -141,13 +213,51 @@ public class JobService {
                 "--rerender-end", Double.toString(request.endSeconds()),
                 "--rerender-transcript", transcript));
         try {
-            runWorker(command);
+            runWorker(command, job.videoPath.getParent(), null);
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             throw new IOException("Clip re-rendering was interrupted.", exception);
         }
         job.clips = readClips(outputDirectory.resolve("metadata.json"));
-        return job.clips.get(clipIndex);
+        return clipWithReview(job.clips.get(clipIndex), job.reviews.get(clipIndex));
+    }
+
+    public List<Path> getExportClipPaths(String jobId) {
+        JobState job = findJob(jobId);
+        if (job.status != JobStatus.DONE) {
+            throw new IllegalArgumentException("Wait for the job to finish before exporting clips.");
+        }
+        boolean hasReviewChoices = !job.reviews.isEmpty();
+        List<Path> paths = new ArrayList<>();
+        for (int index = 0; index < job.clips.size(); index++) {
+            ClipReview review = job.reviews.get(index);
+            if (hasReviewChoices && (review == null || !review.kept())) {
+                continue;
+            }
+            Object file = job.clips.get(index).get("file");
+            if (file instanceof String filename) {
+                Path path = getClipPath(jobId, filename);
+                paths.add(path);
+            }
+        }
+        if (paths.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "No clips are marked Keep yet. Mark clips Keep, then try the ZIP export again.");
+        }
+        return List.copyOf(paths);
+    }
+
+    public void writeClipsZip(List<Path> clips, OutputStream output) throws IOException {
+        try (ZipOutputStream zip = new ZipOutputStream(output)) {
+            int index = 1;
+            for (Path clip : clips) {
+                String entryName = String.format(
+                        Locale.ROOT, "clip-%02d-%s", index++, clip.getFileName());
+                zip.putNextEntry(new ZipEntry(entryName));
+                Files.copy(clip, zip);
+                zip.closeEntry();
+            }
+        }
     }
 
     public @NonNull Path getClipPath(String jobId, String filename) {
@@ -198,7 +308,7 @@ public class JobService {
         if (!Files.isDirectory(uploads)) {
             return 0;
         }
-        long cutoff = System.currentTimeMillis() - retention.toMillis();
+        Instant now = Instant.now();
         int removed = 0;
         try (var directories = Files.list(uploads)) {
             for (Path directory : directories.filter(Files::isDirectory).toList()) {
@@ -207,7 +317,11 @@ public class JobService {
                         || job.status == JobStatus.PROCESSING)) {
                     continue;
                 }
-                if (Files.getLastModifiedTime(directory).toMillis() >= cutoff) {
+                Instant createdAt = job == null
+                        ? Files.readAttributes(directory, BasicFileAttributes.class)
+                                .creationTime().toInstant()
+                        : job.createdAt;
+                if (createdAt.plus(retention).isAfter(now)) {
                     continue;
                 }
                 try (var paths = Files.walk(directory)) {
@@ -224,23 +338,23 @@ public class JobService {
 
     private void processJob(JobState job) {
         job.status = JobStatus.PROCESSING;
+        job.stage = JobStage.ANALYSING;
         try {
             Path outputDirectory = job.videoPath.getParent().resolve("output");
             Files.createDirectories(outputDirectory);
             List<String> command = workerCommand(job, outputDirectory);
             JobSettings settings = job.settings;
             addRenderFlags(command, settings);
-            runWorker(command);
+            command.addAll(List.of("--progress-file", job.progressPath.toString()));
+            runWorker(command, job.videoPath.getParent(), job);
             job.clips = readClips(outputDirectory.resolve("metadata.json"));
             job.status = JobStatus.DONE;
+            job.stage = JobStage.REVIEW;
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
-            job.fail("Worker execution was interrupted.");
+            job.fail("Processing was interrupted. Retry the job when you're ready.");
         } catch (Exception exception) {
-            String message = exception.getMessage();
-            job.fail(message == null || message.isBlank()
-                    ? exception.getClass().getSimpleName()
-                    : message);
+            job.fail(plainFailure(exception.getMessage()));
         }
     }
 
@@ -285,21 +399,98 @@ public class JobService {
         }
     }
 
-    private void runWorker(List<String> command) throws IOException, InterruptedException {
+    private void runWorker(List<String> command, Path jobDirectory, JobState job)
+            throws IOException, InterruptedException {
         if (!Files.isRegularFile(pythonPath())) {
-            throw new IOException("Python environment not found at " + pythonPath());
+            throw new IOException("Python environment is not available.");
         }
+        Path logPath = jobDirectory.resolve("worker.log");
         Process process = new ProcessBuilder(command)
                 .directory(projectRoot.toFile())
                 .redirectErrorStream(true)
+                .redirectOutput(logPath.toFile())
                 .start();
-        String processOutput = new String(
-                process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        int exitCode = process.waitFor();
-        if (exitCode != 0) {
-            throw new IOException(
-                    "Worker exited with code " + exitCode + ": " + summarize(processOutput));
+        long deadline = System.nanoTime() + WORKER_TIMEOUT.toNanos();
+        try {
+            while (!process.waitFor(500, TimeUnit.MILLISECONDS)) {
+                if (job != null && Files.isRegularFile(job.progressPath)) {
+                    String workerStage =
+                            Files.readString(job.progressPath, StandardCharsets.UTF_8).strip();
+                    try {
+                        job.stage = JobStage.valueOf(workerStage);
+                    } catch (IllegalArgumentException ignored) {
+                        // Ignore incomplete progress-file writes and retain the last valid stage.
+                    }
+                }
+                if (System.nanoTime() >= deadline) {
+                    terminateProcessTree(process);
+                    process.waitFor();
+                    throw new IOException("Processing timed out.");
+                }
+            }
+        } catch (InterruptedException exception) {
+            terminateProcessTree(process);
+            Thread.currentThread().interrupt();
+            throw exception;
         }
+        int exitCode = process.exitValue();
+        if (exitCode != 0) {
+            throw new IOException(plainFailure(readLogTail(logPath)));
+        }
+    }
+
+    private static void terminateProcessTree(Process process) {
+        process.toHandle().descendants().forEach(ProcessHandle::destroyForcibly);
+        process.destroyForcibly();
+    }
+
+    private static String readLogTail(Path logPath) throws IOException {
+        if (!Files.isRegularFile(logPath)) {
+            return "";
+        }
+        long size = Files.size(logPath);
+        try (InputStream input = Files.newInputStream(logPath)) {
+            input.skip(Math.max(0, size - 16_384));
+            return new String(input.readNBytes(16_384), StandardCharsets.UTF_8);
+        }
+    }
+
+    private static String plainFailure(String details) {
+        String message = details == null ? "" : details.toLowerCase(Locale.ROOT);
+        if (message.contains("too large") || message.contains("file size")
+                || message.contains("maximum upload")) {
+            return "This video is over the 2 GB upload limit. Choose a smaller file and try again.";
+        }
+        if (message.startsWith("this video is over the 2 gb upload limit")
+                || message.startsWith("processing took too long")
+                || message.startsWith("there isn't enough free disk space")
+                || message.startsWith("ffmpeg couldn't render this video")
+                || message.startsWith("we couldn't read this video")
+                || message.startsWith("the local processing setup is incomplete")
+                || message.startsWith("we couldn't process this video")) {
+            return details;
+        }
+        if (message.contains("timed out") || message.contains("timeout")) {
+            return "Processing took too long and timed out. Try a shorter recording, then retry.";
+        }
+        if (message.contains("no space left") || message.contains("disk full")
+                || message.contains("not enough space")) {
+            return "There isn't enough free disk space to finish this job. Free some space, then retry.";
+        }
+        if (message.contains("ffmpeg") || message.contains("calledprocesserror")) {
+            return "FFmpeg couldn't render this video. Check that FFmpeg is installed and the video uses a supported codec, then retry.";
+        }
+        if (message.contains("no such file") || message.contains("not found")
+                || message.contains("does not exist")
+                || message.contains("invalid data") || message.contains("moov atom")
+                || message.contains("corrupt") || message.contains("truncated")
+                || message.contains("could not read")) {
+            return "We couldn't read this video. Check that the MP4 or MKV plays locally, then retry.";
+        }
+        if (message.contains("python environment") || message.contains("worker pipeline")) {
+            return "The local processing setup is incomplete. Set up the Python environment and worker dependencies, then retry.";
+        }
+        return "We couldn't process this video. Check that the MP4 or MKV plays locally and that you have free disk space, then retry.";
     }
 
     private List<Map<String, Object>> readClips(Path metadataPath) throws IOException {
@@ -319,6 +510,27 @@ public class JobService {
             clips.add(clip);
         }
         return List.copyOf(clips);
+    }
+
+    private static Map<String, Object> clipWithReview(
+            Map<String, Object> clip, ClipReview review) {
+        Map<String, Object> reviewedClip = new LinkedHashMap<>(clip);
+        reviewedClip.put("kept", review == null ? null : review.kept());
+        reviewedClip.put("reviewNote", review == null ? "" : review.note());
+        return reviewedClip;
+    }
+
+    private static void removeDirectoryContents(Path directory) throws IOException {
+        if (!Files.isDirectory(directory)) {
+            return;
+        }
+        try (var paths = Files.walk(directory)) {
+            for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
+                if (!path.equals(directory)) {
+                    Files.deleteIfExists(path);
+                }
+            }
+        }
     }
 
     private JobState findJob(String jobId) {
@@ -498,21 +710,20 @@ public class JobService {
                 "Could not locate repository root containing worker/pipeline.py.");
     }
 
-    private static String summarize(String output) {
-        String trimmed = output == null ? "" : output.strip();
-        if (trimmed.isEmpty()) {
-            return "No worker output was produced.";
-        }
-        int maxCharacters = 4000;
-        return trimmed.length() <= maxCharacters
-                ? trimmed
-                : trimmed.substring(trimmed.length() - maxCharacters);
-    }
-
     private enum JobStatus {
         QUEUED,
         PROCESSING,
         DONE,
+        FAILED
+    }
+
+    private enum JobStage {
+        UPLOADED,
+        QUEUED,
+        ANALYSING,
+        RANKING,
+        RENDERING,
+        REVIEW,
         FAILED
     }
 
@@ -535,31 +746,57 @@ public class JobService {
         private final String jobId;
         private final Path videoPath;
         private final JobSettings settings;
+        private final Instant createdAt = Instant.now();
+        private final Instant expiresAt;
+        private final Path progressPath;
+        private final Path reviewPath;
+        private final Map<Integer, ClipReview> reviews = new java.util.concurrent.ConcurrentHashMap<>();
         private volatile JobStatus status = JobStatus.QUEUED;
+        private volatile JobStage stage = JobStage.QUEUED;
         private volatile String error;
         private volatile List<Map<String, Object>> clips = List.of();
 
-        private JobState(String jobId, Path videoPath, JobSettings settings) {
+        private JobState(String jobId, Path videoPath, JobSettings settings, Duration retention) {
             this.jobId = jobId;
             this.videoPath = videoPath;
             this.settings = settings;
+            this.expiresAt = createdAt.plus(retention);
+            this.progressPath = videoPath.getParent().resolve("progress.txt");
+            this.reviewPath = videoPath.getParent().resolve("review.json");
         }
 
         private void fail(String message) {
             error = message;
             status = JobStatus.FAILED;
+            stage = JobStage.FAILED;
         }
 
         private JobResponse toResponse() {
-            return new JobResponse(jobId, status.name(), error, clips);
+            List<Map<String, Object>> reviewedClips = new ArrayList<>(clips.size());
+            for (int index = 0; index < clips.size(); index++) {
+                reviewedClips.add(clipWithReview(clips.get(index), reviews.get(index)));
+            }
+            return new JobResponse(
+                    jobId,
+                    status.name(),
+                    stage.name(),
+                    error,
+                    List.copyOf(reviewedClips),
+                    expiresAt);
         }
     }
 
     public record RerenderRequest(double startSeconds, double endSeconds, String transcript) {}
 
+    public record ClipReviewRequest(boolean kept, String note) {}
+
+    private record ClipReview(boolean kept, String note) {}
+
     public record JobResponse(
             String jobId,
             String status,
+            String stage,
             String error,
-            List<Map<String, Object>> clips) {}
+            List<Map<String, Object>> clips,
+            Instant expiresAt) {}
 }

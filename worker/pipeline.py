@@ -51,7 +51,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--rerender-end", type=float)
     parser.add_argument("--rerender-transcript")
     parser.add_argument("--output-dir", type=Path, default=Path("output"))
+    parser.add_argument("--progress-file", type=Path)
     return parser
+
+
+def _set_stage(args: argparse.Namespace, stage: str) -> None:
+    if args.progress_file is not None:
+        args.progress_file.write_text(stage, encoding="utf-8")
 
 
 def _caption_words(segment: object) -> list[tuple[float, float, str]]:
@@ -164,6 +170,7 @@ def main(argv: list[str] | None = None) -> None:
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     if args.rerender_index is not None:
+        _set_stage(args, "RENDERING")
         _rerender_clip(args, facecam)
         return
 
@@ -177,6 +184,7 @@ def main(argv: list[str] | None = None) -> None:
             parser.error(str(exc))
         manual_transcript = []
         if args.captions:
+            _set_stage(args, "ANALYSING")
             if __package__:
                 from .audio_detect import extracted_audio
             else:
@@ -187,6 +195,7 @@ def main(argv: list[str] | None = None) -> None:
                     model_size=args.model,
                     initial_prompt=args.initial_prompt or None,
                 )
+        _set_stage(args, "RENDERING")
         for index, (start, duration) in enumerate(manual_entries[: args.top], start=1):
             start_seconds = parse_timestamp(start)
             output_path = args.output_dir / f"{args.video.stem}_clip{index:02d}.mp4"
@@ -220,6 +229,7 @@ def main(argv: list[str] | None = None) -> None:
                 }
             )
     else:
+        _set_stage(args, "ANALYSING")
         if __package__:
             from .audio_detect import audio_duration, detect_loud_moments, extracted_audio
         else:
@@ -235,6 +245,7 @@ def main(argv: list[str] | None = None) -> None:
                 model_size=args.model,
                 initial_prompt=args.initial_prompt or None,
             )
+        _set_stage(args, "RANKING")
         candidates = rank_and_merge(
             audio_moments,
             transcript_segments,
@@ -244,6 +255,7 @@ def main(argv: list[str] | None = None) -> None:
             audio_weight=args.audio_weight,
             speech_weight=args.speech_weight,
         )
+        _set_stage(args, "RENDERING")
         for index, candidate in enumerate(candidates, start=1):
             output_path = args.output_dir / f"{args.video.stem}_clip{index:02d}.mp4"
             words = [
