@@ -9,8 +9,11 @@ import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.CodeSource;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -24,9 +27,13 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executor;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
@@ -36,6 +43,7 @@ import org.springframework.web.multipart.MultipartFile;
 
 @Service
 public class JobService {
+    private static final Logger LOGGER = LoggerFactory.getLogger(JobService.class);
     private static final List<String> SHAPES = List.of("vertical", "square", "horizontal");
     private static final List<Integer> LENGTHS = List.of(15, 30, 60);
     private static final Set<String> AUDIO_PRESETS =
@@ -48,27 +56,63 @@ public class JobService {
     private final Executor jobExecutor;
     private final Path projectRoot;
     private final Duration retention;
+    private final JobRepository jobRepository;
+    private final int maxJobsPerOwner;
+    private final long maxVideoBytes;
     private final Map<String, JobState> jobs = new java.util.concurrent.ConcurrentHashMap<>();
 
     @Autowired
     public JobService(
             ObjectMapper objectMapper,
             @Qualifier("jobExecutor") Executor jobExecutor,
-            @Value("${clipaclip.cleanup.retention-hours:72}") long retentionHours) {
+            @Value("${clipaclip.cleanup.retention-hours:72}") long retentionHours,
+            JobRepository jobRepository,
+            @Value("${clipaclip.jobs.max-per-token:5}") int maxJobsPerOwner,
+            @Value("${clipaclip.uploads.max-size-bytes:2147483648}") long maxVideoBytes) {
+        this(
+                objectMapper, jobExecutor, retentionHours, jobRepository,
+                maxJobsPerOwner, maxVideoBytes, locateProjectRoot());
+    }
+
+    JobService(
+            ObjectMapper objectMapper,
+            Executor jobExecutor,
+            long retentionHours,
+            JobRepository jobRepository,
+            int maxJobsPerOwner,
+            long maxVideoBytes,
+            Path projectRoot) {
         if (retentionHours < 1) {
             throw new IllegalArgumentException("Job cleanup retention must be at least one hour.");
+        }
+        if (maxJobsPerOwner < 1) {
+            throw new IllegalArgumentException("The per-session job limit must be at least one.");
+        }
+        if (maxVideoBytes < 1 || maxVideoBytes > MAX_VIDEO_BYTES) {
+            throw new IllegalArgumentException("The configured upload limit must be between 1 byte and 2 GB.");
         }
         this.objectMapper = objectMapper;
         this.jobExecutor = jobExecutor;
         this.retention = Duration.ofHours(retentionHours);
-        this.projectRoot = locateProjectRoot();
+        this.jobRepository = jobRepository;
+        this.maxJobsPerOwner = maxJobsPerOwner;
+        this.maxVideoBytes = maxVideoBytes;
+        this.projectRoot = projectRoot.toAbsolutePath().normalize();
+        restoreJobs();
     }
 
     public JobService(ObjectMapper objectMapper, Executor jobExecutor) {
-        this(objectMapper, jobExecutor, 72);
+        this(
+                objectMapper,
+                jobExecutor,
+                72,
+                new DiskJobRepository(objectMapper, locateProjectRoot().resolve("uploads")),
+                5,
+                MAX_VIDEO_BYTES,
+                locateProjectRoot());
     }
 
-    public JobResponse createJob(
+    public synchronized JobResponse createJob(
             MultipartFile file,
             MultipartFile captionFont,
             String shape,
@@ -83,6 +127,28 @@ public class JobService {
             String audioPreset,
             boolean normalizeAudio,
             String manualTimes) throws IOException {
+        return createJob(
+                file, captionFont, shape, length, top, facecam, autoFacecam, captions,
+                captionSize, captionColor, captionHighlightColor, audioPreset,
+                normalizeAudio, manualTimes, "local");
+    }
+
+    public synchronized JobResponse createJob(
+            MultipartFile file,
+            MultipartFile captionFont,
+            String shape,
+            int length,
+            int top,
+            String facecam,
+            boolean autoFacecam,
+            boolean captions,
+            int captionSize,
+            String captionColor,
+            String captionHighlightColor,
+            String audioPreset,
+            boolean normalizeAudio,
+            String manualTimes,
+            String ownerLabel) throws IOException {
         validateOptions(file, shape, length, top, facecam, autoFacecam, captions,
                 captionSize, captionColor, captionHighlightColor, audioPreset);
         String fileName = safeFilename(file.getOriginalFilename(), "video");
@@ -92,6 +158,7 @@ public class JobService {
         }
         Path fontPath = validateFont(captionFont);
         List<String> timestampLines = validateManualTimes(manualTimes, top);
+        ensureJobQuota(ownerLabel == null || ownerLabel.isBlank() ? "local" : ownerLabel);
 
         String jobId = UUID.randomUUID().toString();
         Path jobDirectory = projectRoot.resolve("uploads").resolve(jobId);
@@ -117,20 +184,93 @@ public class JobService {
                 shape, length, top, facecam, autoFacecam, captions, captionSize,
                 captionColor, captionHighlightColor, fontPath, audioPreset,
                 normalizeAudio, manualTimesPath);
-        JobState job = new JobState(jobId, videoPath, settings, retention);
-        jobs.put(jobId, job);
         try {
-            jobExecutor.execute(() -> processJob(job));
-        } catch (RuntimeException exception) {
-            jobs.remove(jobId);
-            throw new IOException("Could not queue the video-processing job.", exception);
+            return registerJob(jobId, videoPath, settings, ownerLabel);
+        } catch (RuntimeException | IOException exception) {
+            cleanupUnregisteredJob(jobDirectory, exception);
+            throw exception;
         }
-        return job.toResponse();
+    }
+
+    public synchronized JobResponse createJobFromPath(
+            Path stagedVideo,
+            String originalFilename,
+            Path stagedFont,
+            UploadService.UploadOptions options,
+            String ownerLabel) throws IOException {
+        if (stagedVideo == null || !Files.isRegularFile(stagedVideo)) {
+            throw new IllegalArgumentException("The uploaded video is not available.");
+        }
+        if (Files.size(stagedVideo) < 1 || Files.size(stagedVideo) > maxVideoBytes) {
+            throw new IllegalArgumentException("Video upload exceeds the 2 GB limit or is empty.");
+        }
+        validateSettings(
+                options.shape(), options.length(), options.top(), options.facecam(),
+                options.autoFacecam(), options.captions(), options.captionSize(),
+                options.captionColor(), options.captionHighlightColor(), options.audioPreset());
+        String fileName = safeFilename(originalFilename, "video");
+        String lowercaseName = fileName.toLowerCase(Locale.ROOT);
+        if (!lowercaseName.endsWith(".mp4") && !lowercaseName.endsWith(".mkv")) {
+            throw new IllegalArgumentException("Only MP4 and MKV videos are supported.");
+        }
+        Path fontPath = stagedFont;
+        if (fontPath != null) {
+            String fontName = safeFilename(fontPath.getFileName().toString(), "font");
+            if (!fontName.toLowerCase(Locale.ROOT).endsWith(".ttf")
+                    && !fontName.toLowerCase(Locale.ROOT).endsWith(".otf")) {
+                throw new IllegalArgumentException("Custom fonts must use a .ttf or .otf extension.");
+            }
+            if (Files.size(fontPath) > MAX_FONT_BYTES) {
+                throw new IllegalArgumentException("Custom font upload must be 10 MB or smaller.");
+            }
+        }
+        List<String> timestampLines = validateManualTimes(options.manualTimes(), options.top());
+        ensureJobQuota(ownerLabel == null || ownerLabel.isBlank() ? "local" : ownerLabel);
+        String jobId = UUID.randomUUID().toString();
+        Path jobDirectory = projectRoot.resolve("uploads").resolve(jobId);
+        Files.createDirectories(jobDirectory);
+        Path videoPath = jobDirectory.resolve(fileName);
+        Files.move(stagedVideo, videoPath, StandardCopyOption.REPLACE_EXISTING);
+        if (fontPath != null) {
+            Path storedFont = jobDirectory.resolve(fontPath.getFileName());
+            Files.move(fontPath, storedFont, StandardCopyOption.REPLACE_EXISTING);
+            fontPath = storedFont;
+        }
+        Path manualTimesPath = null;
+        if (!timestampLines.isEmpty()) {
+            manualTimesPath = jobDirectory.resolve("manual-times.txt");
+            Files.write(manualTimesPath, timestampLines, StandardCharsets.UTF_8);
+        }
+        JobSettings settings = new JobSettings(
+                options.shape(), options.length(), options.top(), options.facecam(),
+                options.autoFacecam(), options.captions(), options.captionSize(),
+                options.captionColor(), options.captionHighlightColor(), fontPath,
+                options.audioPreset(), options.normalizeAudio(), manualTimesPath);
+        try {
+            return registerJob(jobId, videoPath, settings, ownerLabel);
+        } catch (RuntimeException | IOException exception) {
+            try {
+                if (Files.exists(videoPath)) {
+                    Files.move(videoPath, stagedVideo, StandardCopyOption.REPLACE_EXISTING);
+                }
+                if (stagedFont != null && fontPath != null && Files.exists(fontPath)) {
+                    Files.move(fontPath, stagedFont, StandardCopyOption.REPLACE_EXISTING);
+                }
+                cleanupUnregisteredJob(jobDirectory, exception);
+            } catch (IOException cleanupException) {
+                exception.addSuppressed(cleanupException);
+            }
+            throw exception;
+        }
     }
 
     public JobResponse getJob(String jobId) {
         JobState job = findJob(jobId);
         return job.toResponse();
+    }
+
+    public void ensureCanCreateJob(String ownerLabel) {
+        ensureJobQuota(ownerLabel == null || ownerLabel.isBlank() ? "local" : ownerLabel);
     }
 
     public Map<String, Object> updateClipReview(
@@ -153,6 +293,7 @@ public class JobService {
         synchronized (job.reviews) {
             job.reviews.put(clipIndex, review);
             objectMapper.writeValue(job.reviewPath.toFile(), job.reviews);
+            persist(job);
         }
         return clipWithReview(job.clips.get(clipIndex), review);
     }
@@ -175,12 +316,7 @@ public class JobService {
         job.error = null;
         job.status = JobStatus.QUEUED;
         job.stage = JobStage.QUEUED;
-        try {
-            jobExecutor.execute(() -> processJob(job));
-        } catch (RuntimeException exception) {
-            job.fail("The studio couldn't queue this retry. Please try again.");
-            throw new IOException("The studio couldn't queue this retry. Please try again.", exception);
-        }
+        queueJob(job);
         return job.toResponse();
     }
 
@@ -213,12 +349,13 @@ public class JobService {
                 "--rerender-end", Double.toString(request.endSeconds()),
                 "--rerender-transcript", transcript));
         try {
-            runWorker(command, job.videoPath.getParent(), null);
+            runWorkerQueued(command, job.videoPath.getParent());
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             throw new IOException("Clip re-rendering was interrupted.", exception);
         }
         job.clips = readClips(outputDirectory.resolve("metadata.json"));
+        persist(job);
         return clipWithReview(job.clips.get(clipIndex), job.reviews.get(clipIndex));
     }
 
@@ -312,16 +449,25 @@ public class JobService {
         int removed = 0;
         try (var directories = Files.list(uploads)) {
             for (Path directory : directories.filter(Files::isDirectory).toList()) {
+                if (directory.getFileName().toString().equals(".partial")) {
+                    continue;
+                }
                 JobState job = jobs.get(directory.getFileName().toString());
                 if (job != null && (job.status == JobStatus.QUEUED
                         || job.status == JobStatus.PROCESSING)) {
                     continue;
                 }
-                Instant createdAt = job == null
-                        ? Files.readAttributes(directory, BasicFileAttributes.class)
-                                .creationTime().toInstant()
-                        : job.createdAt;
-                if (createdAt.plus(retention).isAfter(now)) {
+                Path snapshotPath = directory.resolve("job.json");
+                Instant expiresAt;
+                if (job != null) {
+                    expiresAt = job.expiresAt;
+                } else if (Files.isRegularFile(snapshotPath)) {
+                    expiresAt = objectMapper.readValue(snapshotPath.toFile(), JobRecord.class).expiresAt();
+                } else {
+                    expiresAt = Files.readAttributes(directory, BasicFileAttributes.class)
+                            .creationTime().toInstant().plus(retention);
+                }
+                if (expiresAt.isAfter(now)) {
                     continue;
                 }
                 try (var paths = Files.walk(directory)) {
@@ -330,6 +476,7 @@ public class JobService {
                     }
                 }
                 jobs.remove(directory.getFileName().toString());
+                jobRepository.delete(directory.getFileName().toString());
                 removed++;
             }
         }
@@ -340,6 +487,8 @@ public class JobService {
         job.status = JobStatus.PROCESSING;
         job.stage = JobStage.ANALYSING;
         try {
+            job.audioWarning = inspectAudioTracks(job.videoPath);
+            persist(job);
             Path outputDirectory = job.videoPath.getParent().resolve("output");
             Files.createDirectories(outputDirectory);
             List<String> command = workerCommand(job, outputDirectory);
@@ -350,11 +499,14 @@ public class JobService {
             job.clips = readClips(outputDirectory.resolve("metadata.json"));
             job.status = JobStatus.DONE;
             job.stage = JobStage.REVIEW;
+            persist(job);
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             job.fail("Processing was interrupted. Retry the job when you're ready.");
+            persistAfterFailure(job);
         } catch (Exception exception) {
             job.fail(plainFailure(exception.getMessage()));
+            persistAfterFailure(job);
         }
     }
 
@@ -404,6 +556,7 @@ public class JobService {
         if (!Files.isRegularFile(pythonPath())) {
             throw new IOException("Python environment is not available.");
         }
+
         Path logPath = jobDirectory.resolve("worker.log");
         Process process = new ProcessBuilder(command)
                 .directory(projectRoot.toFile())
@@ -417,7 +570,11 @@ public class JobService {
                     String workerStage =
                             Files.readString(job.progressPath, StandardCharsets.UTF_8).strip();
                     try {
-                        job.stage = JobStage.valueOf(workerStage);
+                        JobStage updatedStage = JobStage.valueOf(workerStage);
+                        if (job.stage != updatedStage) {
+                            job.stage = updatedStage;
+                            persist(job);
+                        }
                     } catch (IllegalArgumentException ignored) {
                         // Ignore incomplete progress-file writes and retain the last valid stage.
                     }
@@ -436,6 +593,40 @@ public class JobService {
         int exitCode = process.exitValue();
         if (exitCode != 0) {
             throw new IOException(plainFailure(readLogTail(logPath)));
+        }
+    }
+
+    private void runWorkerQueued(List<String> command, Path jobDirectory)
+            throws IOException, InterruptedException {
+        CompletableFuture<Void> completion = new CompletableFuture<>();
+        try {
+            jobExecutor.execute(() -> {
+                try {
+                    runWorker(command, jobDirectory, null);
+                    completion.complete(null);
+                } catch (IOException | InterruptedException | RuntimeException exception) {
+                    completion.completeExceptionally(exception);
+                }
+            });
+        } catch (RuntimeException exception) {
+            throw new TooManyRequestsException(
+                    "The processing queue is full. Wait for a running job to finish, then try again.",
+                    exception);
+        }
+        try {
+            completion.get();
+        } catch (ExecutionException exception) {
+            Throwable cause = exception.getCause();
+            if (cause instanceof IOException ioException) {
+                throw ioException;
+            }
+            if (cause instanceof InterruptedException interruptedException) {
+                throw interruptedException;
+            }
+            if (cause instanceof RuntimeException runtimeException) {
+                throw runtimeException;
+            }
+            throw new IOException("Clip re-rendering could not be completed.", cause);
         }
     }
 
@@ -548,16 +739,25 @@ public class JobService {
                         : Path.of(".venv", "bin", "python"));
     }
 
-    private static void validateOptions(
+    private void validateOptions(
             MultipartFile file, String shape, int length, int top, String facecam,
             boolean autoFacecam, boolean captions, int captionSize, String captionColor,
             String captionHighlightColor, String audioPreset) {
         if (file == null || file.isEmpty()) {
             throw new IllegalArgumentException("Select a non-empty MP4 or MKV video.");
         }
-        if (file.getSize() > MAX_VIDEO_BYTES) {
+        if (file.getSize() > maxVideoBytes) {
             throw new IllegalArgumentException("Video upload exceeds the 2 GB limit.");
         }
+        validateSettings(
+                shape, length, top, facecam, autoFacecam, captions, captionSize,
+                captionColor, captionHighlightColor, audioPreset);
+    }
+
+    private static void validateSettings(
+            String shape, int length, int top, String facecam,
+            boolean autoFacecam, boolean captions, int captionSize, String captionColor,
+            String captionHighlightColor, String audioPreset) {
         if (!SHAPES.contains(shape)) {
             throw new IllegalArgumentException("Shape must be vertical, square, or horizontal.");
         }
@@ -686,7 +886,7 @@ public class JobService {
         }
     }
 
-    private static Path locateProjectRoot() {
+    static Path locateProjectRoot() {
         LinkedHashSet<Path> searchRoots = new LinkedHashSet<>();
         searchRoots.add(Path.of("").toAbsolutePath().normalize());
         try {
@@ -708,6 +908,157 @@ public class JobService {
         }
         throw new IllegalStateException(
                 "Could not locate repository root containing worker/pipeline.py.");
+    }
+
+    static String ownerLabelFor(String token) {
+        if (token == null || token.isBlank()) {
+            return "local";
+        }
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(token.getBytes(StandardCharsets.UTF_8));
+            return "session-" + java.util.HexFormat.of().formatHex(digest, 0, 8);
+        } catch (NoSuchAlgorithmException exception) {
+            throw new IllegalStateException("SHA-256 is unavailable.", exception);
+        }
+    }
+
+    private synchronized JobResponse registerJob(
+            String jobId, Path videoPath, JobSettings settings, String ownerLabel) throws IOException {
+        String normalizedOwner = ownerLabel == null || ownerLabel.isBlank() ? "local" : ownerLabel;
+        JobState job = null;
+        try {
+            ensureJobQuota(normalizedOwner);
+            job = new JobState(jobId, videoPath, settings, retention, normalizedOwner);
+            jobs.put(jobId, job);
+            queueJob(job);
+        } catch (RuntimeException | IOException exception) {
+            jobs.remove(jobId);
+            throw exception;
+        }
+        return job.toResponse();
+    }
+
+    private void ensureJobQuota(String ownerLabel) {
+        Instant cutoff = Instant.now().minus(retention);
+        long recentJobs = jobs.values().stream()
+                .filter(job -> ownerLabel.equals(job.ownerLabel))
+                .filter(job -> job.createdAt.isAfter(cutoff)
+                        || job.status == JobStatus.QUEUED
+                        || job.status == JobStatus.PROCESSING)
+                .count();
+        if (recentJobs >= maxJobsPerOwner) {
+            throw new TooManyRequestsException(
+                    "This session has reached its active/recent job limit. Wait for older jobs to expire, then try again.");
+        }
+    }
+
+    private void queueJob(JobState job) throws IOException {
+        job.status = JobStatus.QUEUED;
+        job.stage = JobStage.QUEUED;
+        persist(job);
+        try {
+            jobExecutor.execute(() -> processJob(job));
+        } catch (RuntimeException exception) {
+            job.fail("The processing queue is full. Wait for a running job to finish, then try again.");
+            persistAfterFailure(job);
+            throw new TooManyRequestsException(
+                    "The processing queue is full. Wait for a running job to finish, then try again.",
+                    exception);
+        }
+    }
+
+    private void restoreJobs() {
+        List<JobState> restart = new ArrayList<>();
+        Instant now = Instant.now();
+        try {
+            jobRepository.loadAll().stream()
+                    .sorted(Comparator.comparing(JobRecord::createdAt))
+                    .forEach(record -> {
+                        if (!record.expiresAt().isAfter(now)) {
+                            return;
+                        }
+                        JobState restored = JobState.fromRecord(record);
+                        jobs.put(restored.jobId, restored);
+                        if (restored.status == JobStatus.QUEUED
+                                || restored.status == JobStatus.PROCESSING) {
+                            if (!Files.isRegularFile(restored.videoPath)) {
+                                restored.fail(
+                                        "The original video is missing. Upload it again to retry this job.");
+                                persistAfterFailure(restored);
+                            } else {
+                                restored.status = JobStatus.QUEUED;
+                                restored.stage = JobStage.QUEUED;
+                                restart.add(restored);
+                            }
+                        }
+                    });
+            for (JobState job : restart) {
+                queueJob(job);
+            }
+        } catch (IOException exception) {
+            throw new IllegalStateException("Could not restore saved clipAclip jobs.", exception);
+        }
+    }
+
+    private void persist(JobState job) throws IOException {
+        jobRepository.save(job.record());
+    }
+
+    private void persistAfterFailure(JobState job) {
+        try {
+            persist(job);
+        } catch (IOException exception) {
+            LOGGER.error("Could not persist failed job {}.", job.jobId, exception);
+        }
+    }
+
+    private static void cleanupUnregisteredJob(Path jobDirectory, Exception originalException) {
+        try {
+            removeDirectoryContents(jobDirectory);
+            Files.deleteIfExists(jobDirectory);
+        } catch (IOException cleanupException) {
+            originalException.addSuppressed(cleanupException);
+        }
+    }
+
+    private String inspectAudioTracks(Path videoPath) {
+        Path outputPath = videoPath.getParent().resolve("audio-streams.txt");
+        try {
+            Process process = new ProcessBuilder(
+                    "ffprobe", "-v", "error", "-select_streams", "a",
+                    "-show_entries", "stream=index", "-of", "csv=p=0",
+                    videoPath.toString())
+                    .redirectErrorStream(true)
+                    .redirectOutput(outputPath.toFile())
+                    .start();
+            if (!process.waitFor(5, TimeUnit.SECONDS)) {
+                terminateProcessTree(process);
+                return null;
+            }
+            if (process.exitValue() != 0 || !Files.isRegularFile(outputPath)) {
+                return null;
+            }
+            long audioTracks = Files.readAllLines(outputPath, StandardCharsets.UTF_8).stream()
+                    .filter(line -> !line.isBlank())
+                    .count();
+            if (audioTracks > 1) {
+                return "Multiple audio tracks detected — make sure your mic and game audio are on Track 1 for speech detection";
+            }
+            return null;
+        } catch (IOException exception) {
+            LOGGER.debug("ffprobe could not inspect audio tracks for {}.", videoPath, exception);
+            return null;
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            return null;
+        } finally {
+            try {
+                Files.deleteIfExists(outputPath);
+            } catch (IOException exception) {
+                LOGGER.debug("Could not remove temporary audio inspection output.", exception);
+            }
+        }
     }
 
     private enum JobStatus {
@@ -746,23 +1097,126 @@ public class JobService {
         private final String jobId;
         private final Path videoPath;
         private final JobSettings settings;
-        private final Instant createdAt = Instant.now();
+        private final Instant createdAt;
+        private volatile Instant updatedAt;
         private final Instant expiresAt;
         private final Path progressPath;
         private final Path reviewPath;
+        private final String ownerLabel;
         private final Map<Integer, ClipReview> reviews = new java.util.concurrent.ConcurrentHashMap<>();
         private volatile JobStatus status = JobStatus.QUEUED;
         private volatile JobStage stage = JobStage.QUEUED;
         private volatile String error;
+        private volatile String audioWarning;
         private volatile List<Map<String, Object>> clips = List.of();
 
-        private JobState(String jobId, Path videoPath, JobSettings settings, Duration retention) {
+        private JobState(
+                String jobId,
+                Path videoPath,
+                JobSettings settings,
+                Duration retention,
+                String ownerLabel) {
+            Instant createdAt = Instant.now();
             this.jobId = jobId;
             this.videoPath = videoPath;
             this.settings = settings;
+            this.createdAt = createdAt;
+            this.updatedAt = createdAt;
             this.expiresAt = createdAt.plus(retention);
             this.progressPath = videoPath.getParent().resolve("progress.txt");
             this.reviewPath = videoPath.getParent().resolve("review.json");
+            this.ownerLabel = ownerLabel == null ? "local" : ownerLabel;
+        }
+
+        private JobState(
+                String jobId,
+                Path videoPath,
+                JobSettings settings,
+                Instant createdAt,
+                Instant updatedAt,
+                Instant expiresAt,
+                String ownerLabel) {
+            this.jobId = jobId;
+            this.videoPath = videoPath;
+            this.settings = settings;
+            this.createdAt = createdAt;
+            this.updatedAt = updatedAt == null ? createdAt : updatedAt;
+            this.expiresAt = expiresAt == null ? createdAt.plus(Duration.ofHours(72)) : expiresAt;
+            this.progressPath = videoPath.getParent().resolve("progress.txt");
+            this.reviewPath = videoPath.getParent().resolve("review.json");
+            this.ownerLabel = ownerLabel == null ? "local" : ownerLabel;
+        }
+
+        private static JobState fromRecord(JobRecord record) {
+            JobRecord.Settings saved = record.settings();
+            JobSettings settings = new JobSettings(
+                    saved.shape(),
+                    saved.length(),
+                    saved.top(),
+                    saved.facecam(),
+                    saved.autoFacecam(),
+                    saved.captions(),
+                    saved.captionSize(),
+                    saved.captionColor(),
+                    saved.captionHighlightColor(),
+                    saved.captionFont() == null ? null : Path.of(saved.captionFont()),
+                    saved.audioPreset(),
+                    saved.normalizeAudio(),
+                    saved.manualTimes() == null ? null : Path.of(saved.manualTimes()));
+            JobState restored = new JobState(
+                    record.jobId(),
+                    Path.of(record.videoPath()),
+                    settings,
+                    record.createdAt(),
+                    record.updatedAt(),
+                    record.expiresAt(),
+                    record.ownerLabel());
+            restored.status = JobStatus.valueOf(record.status());
+            restored.stage = JobStage.valueOf(record.stage());
+            restored.error = record.error();
+            restored.audioWarning = record.audioWarning();
+            restored.clips = record.clips() == null ? List.of() : record.clips();
+            if (record.reviews() != null) {
+                record.reviews().forEach((index, review) -> restored.reviews.put(
+                        index, new ClipReview(review.kept(), review.note())));
+            }
+            return restored;
+        }
+
+        private JobRecord record() {
+            updatedAt = Instant.now();
+            Map<Integer, JobRecord.Review> savedReviews = new LinkedHashMap<>();
+            reviews.forEach((index, review) -> savedReviews.put(
+                    index, new JobRecord.Review(review.kept(), review.note())));
+            JobRecord.Settings savedSettings = new JobRecord.Settings(
+                    settings.shape(),
+                    settings.length(),
+                    settings.top(),
+                    settings.facecam(),
+                    settings.autoFacecam(),
+                    settings.captions(),
+                    settings.captionSize(),
+                    settings.captionColor(),
+                    settings.captionHighlightColor(),
+                    settings.captionFont() == null ? null : settings.captionFont().toString(),
+                    settings.audioPreset(),
+                    settings.normalizeAudio(),
+                    settings.manualTimes() == null ? null : settings.manualTimes().toString());
+            return new JobRecord(
+                    jobId,
+                    videoPath.toString(),
+                    videoPath.getParent().resolve("output").toString(),
+                    savedSettings,
+                    createdAt,
+                    updatedAt,
+                    expiresAt,
+                    status.name(),
+                    stage.name(),
+                    error,
+                    clips,
+                    savedReviews,
+                    ownerLabel,
+                    audioWarning);
         }
 
         private void fail(String message) {
@@ -782,7 +1236,9 @@ public class JobService {
                     stage.name(),
                     error,
                     List.copyOf(reviewedClips),
-                    expiresAt);
+                    expiresAt,
+                    ownerLabel,
+                    audioWarning);
         }
     }
 
@@ -798,5 +1254,17 @@ public class JobService {
             String stage,
             String error,
             List<Map<String, Object>> clips,
-            Instant expiresAt) {}
+            Instant expiresAt,
+            String ownerLabel,
+            String audioWarning) {}
+
+    public static class TooManyRequestsException extends RuntimeException {
+        public TooManyRequestsException(String message) {
+            super(message);
+        }
+
+        public TooManyRequestsException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
 }

@@ -67,7 +67,8 @@ development default (`CLIP2026`) is active. Do not expose the studio to a
 network or tunnel while using that default.
 
 Uploaded source videos and rendered clips are stored under `uploads/`.
-Expired job folders are automatically deleted after 72 hours by default.
+Non-expired jobs are restored after an API restart; large uploads use resumable
+chunks. Expired job folders are automatically deleted after 72 hours by default.
 Set `CLIPACLIP_JOB_RETENTION_HOURS` to change that window. CLI outputs default
 to `output/`. These runtime folders and common video/audio files are ignored
 by Git.

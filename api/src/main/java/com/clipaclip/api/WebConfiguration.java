@@ -25,7 +25,7 @@ public class WebConfiguration implements WebMvcConfigurer {
     public void addCorsMappings(@NonNull CorsRegistry registry) {
         registry.addMapping("/api/**")
                 .allowedOrigins("http://localhost:3000")
-                .allowedMethods("GET", "POST", "OPTIONS")
+                .allowedMethods("GET", "POST", "PUT", "OPTIONS")
                 .allowedHeaders(HttpHeaders.CONTENT_TYPE, "X-Access-Token")
                 .maxAge(3600);
     }
@@ -60,6 +60,6 @@ public class WebConfiguration implements WebMvcConfigurer {
             }
         };
         registry.addInterceptor(accessTokenInterceptor)
-                .addPathPatterns("/api/jobs", "/api/jobs/**");
+                .addPathPatterns("/api/jobs", "/api/jobs/**", "/api/uploads/**");
     }
 }

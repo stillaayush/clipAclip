@@ -3,6 +3,7 @@ package com.clipaclip.api;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.core.task.TaskExecutor;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
@@ -27,11 +28,16 @@ public class ClipAclipApiApplication {
     }
 
     @Bean("jobExecutor")
-    TaskExecutor jobExecutor() {
+    TaskExecutor jobExecutor(
+            @Value("${clipaclip.jobs.max-concurrent:1}") int maxConcurrent,
+            @Value("${clipaclip.jobs.queue-capacity:50}") int queueCapacity) {
+        if (maxConcurrent < 1 || queueCapacity < 1) {
+            throw new IllegalArgumentException("Job concurrency and queue capacity must be at least one.");
+        }
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
-        executor.setCorePoolSize(2);
-        executor.setMaxPoolSize(4);
-        executor.setQueueCapacity(50);
+        executor.setCorePoolSize(maxConcurrent);
+        executor.setMaxPoolSize(maxConcurrent);
+        executor.setQueueCapacity(queueCapacity);
         executor.setThreadNamePrefix("clipaclip-job-");
         executor.setWaitForTasksToCompleteOnShutdown(true);
         return executor;

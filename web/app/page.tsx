@@ -22,6 +22,16 @@ type Job = {
   error?: string | null;
   clips: Clip[];
   expiresAt: string;
+  audioWarning?: string | null;
+};
+
+type UploadStatus = {
+  uploadId: string;
+  size: number;
+  chunkSize: number;
+  chunkCount: number;
+  receivedChunks: number[];
+  completedJob?: Job | null;
 };
 
 type Shape = "vertical" | "square" | "horizontal";
@@ -320,6 +330,27 @@ async function authenticatedFetch(
   const response = await fetch(input, init);
   if (response.status === 401) onUnauthorized();
   return response;
+}
+
+async function retryableFetch(
+  input: RequestInfo | URL,
+  init: RequestInit,
+  onUnauthorized: () => void,
+): Promise<Response> {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const response = await authenticatedFetch(input, init, onUnauthorized);
+      if (response.status === 401 || response.ok
+        || ![408, 429, 500, 502, 503, 504].includes(response.status)
+        || attempt === 3) {
+        return response;
+      }
+    } catch (error) {
+      if (attempt === 3) throw error;
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 500 * (2 ** attempt)));
+  }
+  throw new Error("Upload retry limit was reached.");
 }
 
 function formatTime(seconds: number): string {
@@ -633,6 +664,7 @@ export default function Home() {
   const [top, setTop] = useState(5);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadError, setUploadError] = useState("");
   const [jobId, setJobId] = useState("");
   const [job, setJob] = useState<Job | null>(null);
@@ -649,7 +681,6 @@ export default function Home() {
 
   const handleSessionExpired = useCallback(() => {
     window.localStorage.removeItem("clipaclip-token");
-    window.localStorage.removeItem("clipaclip-job-id");
     setToken("");
     setJob(null);
     setJobId("");
@@ -769,6 +800,7 @@ export default function Home() {
       }
       window.localStorage.setItem("clipaclip-token", result.token);
       setToken(result.token);
+      setJobId(window.localStorage.getItem("clipaclip-job-id") ?? "");
       setAccessCode("");
     } catch (error) {
       setAuthError(error instanceof Error ? error.message : "Could not connect to clipAclip.");
@@ -862,57 +894,178 @@ export default function Home() {
       return;
     }
     setUploading(true);
+    setUploadProgress(0);
     setUploadError("");
     setPollError("");
     setJob(null);
     setJobId("");
     window.localStorage.removeItem("clipaclip-job-id");
 
-    const formData = new FormData();
-    formData.append("file", file);
-    formData.append("shape", shape);
-    formData.append("length", String(length));
-    formData.append("top", String(top));
-    if (facecamEnabled && shape === "vertical") {
-      formData.append("autoFacecam", String(autoFacecam));
-      if (!autoFacecam) {
-        formData.append(
-          "facecam",
-          [facecamRect.x, facecamRect.y, facecamRect.w, facecamRect.h]
-            .map((coordinate) => coordinate.toFixed(5))
-            .join(","),
-        );
-      }
-    }
-    formData.append("captions", String(captionsEnabled));
-    formData.append("captionSize", String(captionSize));
-    formData.append("captionColor", captionColor);
-    formData.append("captionHighlightColor", captionHighlightColor);
-    if (captionFont) formData.append("captionFont", captionFont);
-    formData.append("audioPreset", audioPreset);
-    formData.append("normalizeAudio", String(normalizeAudio));
-    if (manualMode) formData.append("manualTimes", manualTimes);
+    const options = {
+      shape,
+      length,
+      top,
+      facecam: facecamEnabled && shape === "vertical" && !autoFacecam
+        ? [facecamRect.x, facecamRect.y, facecamRect.w, facecamRect.h]
+          .map((coordinate) => coordinate.toFixed(5))
+          .join(",")
+        : null,
+      autoFacecam: facecamEnabled && shape === "vertical" && autoFacecam,
+      captions: captionsEnabled,
+      captionSize,
+      captionColor,
+      captionHighlightColor,
+      audioPreset,
+      normalizeAudio,
+      manualTimes: manualMode ? manualTimes : null,
+    };
 
     try {
-      const response = await authenticatedFetch(
-        "/api/jobs",
-        {
-          method: "POST",
-          headers: { "X-Access-Token": token },
-          body: formData,
-        },
-        handleSessionExpired,
-      );
-      if (response.status === 401) return;
-      if (!response.ok) {
-        throw new Error(await responseError(response));
+      let result: Job;
+      if (file.size > 64 * 1024 * 1024) {
+        const resumeKey = "clipaclip-upload-resume";
+        const previousResume = window.localStorage.getItem(resumeKey);
+        let uploadId = "";
+        let status: UploadStatus | null = null;
+        if (previousResume) {
+          try {
+            const saved = JSON.parse(previousResume) as {
+              fileName: string; size: number; lastModified: number; uploadId: string;
+            };
+            if (saved.fileName === file.name && saved.size === file.size
+              && saved.lastModified === file.lastModified) {
+              uploadId = saved.uploadId;
+              const statusResponse = await authenticatedFetch(
+                `/api/uploads/${encodeURIComponent(uploadId)}/status`,
+                { headers: { "X-Access-Token": token } },
+                handleSessionExpired,
+              );
+              if (statusResponse.status === 401) return;
+              if (statusResponse.ok) {
+                status = await statusResponse.json() as UploadStatus;
+              } else if (statusResponse.status === 404) {
+                uploadId = "";
+              } else {
+                throw new Error(await responseError(statusResponse));
+              }
+            }
+          } catch {
+            window.localStorage.removeItem(resumeKey);
+          }
+        }
+
+        if (status?.completedJob) {
+          result = status.completedJob;
+        } else {
+          if (!uploadId) {
+            const initData = new FormData();
+            initData.append("metadata", new Blob([JSON.stringify({
+              fileName: file.name,
+              size: file.size,
+              options,
+            })], { type: "application/json" }));
+            if (captionFont) initData.append("captionFont", captionFont);
+            const initResponse = await authenticatedFetch(
+              "/api/uploads/init",
+              { method: "POST", headers: { "X-Access-Token": token }, body: initData },
+              handleSessionExpired,
+            );
+            if (initResponse.status === 401) return;
+            if (!initResponse.ok) throw new Error(await responseError(initResponse));
+            status = await initResponse.json() as UploadStatus;
+            uploadId = status.uploadId;
+            window.localStorage.setItem(resumeKey, JSON.stringify({
+              fileName: file.name,
+              size: file.size,
+              lastModified: file.lastModified,
+              uploadId,
+            }));
+          }
+
+          if (!status) {
+            const statusResponse = await authenticatedFetch(
+              `/api/uploads/${encodeURIComponent(uploadId)}/status`,
+              { headers: { "X-Access-Token": token } },
+              handleSessionExpired,
+            );
+            if (statusResponse.status === 401) return;
+            if (!statusResponse.ok) throw new Error(await responseError(statusResponse));
+            status = await statusResponse.json() as UploadStatus;
+          }
+          if (status.completedJob) {
+            result = status.completedJob;
+          } else {
+            const received = new Set(status.receivedChunks);
+            let sentBytes = status.receivedChunks.reduce((total, index) => (
+              total + Math.min(status!.chunkSize, file.size - index * status!.chunkSize)
+            ), 0);
+            setUploadProgress(Math.floor((sentBytes / file.size) * 100));
+            for (let index = 0; index < status.chunkCount; index++) {
+              if (received.has(index)) continue;
+              const start = index * status.chunkSize;
+              const end = Math.min(file.size, start + status.chunkSize);
+              const response = await retryableFetch(
+                `/api/uploads/${encodeURIComponent(uploadId)}/chunks/${index}`,
+                {
+                  method: "PUT",
+                  headers: {
+                    "X-Access-Token": token,
+                    "Content-Type": "application/octet-stream",
+                  },
+                  body: file.slice(start, end),
+                },
+                handleSessionExpired,
+              );
+              if (response.status === 401) return;
+              if (!response.ok) throw new Error(await responseError(response));
+              sentBytes += end - start;
+              setUploadProgress(Math.floor((sentBytes / file.size) * 100));
+            }
+            const completeResponse = await retryableFetch(
+              `/api/uploads/${encodeURIComponent(uploadId)}/complete`,
+              { method: "POST", headers: { "X-Access-Token": token } },
+              handleSessionExpired,
+            );
+            if (completeResponse.status === 401) return;
+            if (!completeResponse.ok) throw new Error(await responseError(completeResponse));
+            result = await completeResponse.json() as Job;
+          }
+        }
+        window.localStorage.removeItem(resumeKey);
+      } else {
+        const formData = new FormData();
+        formData.append("file", file);
+        formData.append("shape", shape);
+        formData.append("length", String(length));
+        formData.append("top", String(top));
+        if (options.facecam) formData.append("facecam", options.facecam);
+        if (options.autoFacecam) formData.append("autoFacecam", "true");
+        formData.append("captions", String(captionsEnabled));
+        formData.append("captionSize", String(captionSize));
+        formData.append("captionColor", captionColor);
+        formData.append("captionHighlightColor", captionHighlightColor);
+        if (captionFont) formData.append("captionFont", captionFont);
+        formData.append("audioPreset", audioPreset);
+        formData.append("normalizeAudio", String(normalizeAudio));
+        if (manualMode) formData.append("manualTimes", manualTimes);
+        const response = await authenticatedFetch(
+          "/api/jobs",
+          { method: "POST", headers: { "X-Access-Token": token }, body: formData },
+          handleSessionExpired,
+        );
+        if (response.status === 401) return;
+        if (!response.ok) throw new Error(await responseError(response));
+        result = await response.json() as Job;
+        setUploadProgress(100);
       }
-      const result = await response.json() as Job;
       setJob(result);
       setJobId(result.jobId);
       window.localStorage.setItem("clipaclip-job-id", result.jobId);
     } catch (error) {
-      setUploadError(error instanceof Error ? error.message : "Upload failed. Please try again.");
+      const message = error instanceof Error ? error.message : "Upload failed. Please try again.";
+      setUploadError(file.size > 64 * 1024 * 1024
+        ? `${message} The partial upload is saved; submit the same file again to resume.`
+        : message);
     } finally {
       setUploading(false);
     }
@@ -1272,7 +1425,25 @@ export default function Home() {
                 </div>
               )}
             </div>
-            {uploading && <p className="rounded-xl border border-line bg-[#11141c] p-4 text-sm text-slate-300">Uploading your recording…</p>}
+            {uploading && (
+              <div className="rounded-xl border border-line bg-[#11141c] p-4 text-sm text-slate-300">
+                <div className="flex justify-between gap-3">
+                  <span>{file && file.size > 64 * 1024 * 1024 ? "Uploading in resumable chunks…" : "Uploading your recording…"}</span>
+                  <span>{uploadProgress}%</span>
+                </div>
+                <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-800">
+                  <div className="h-full rounded-full bg-[#9af25c] transition-[width]" style={{ width: `${uploadProgress}%` }} />
+                </div>
+                {file && file.size > 64 * 1024 * 1024 && (
+                  <p className="mt-2 text-xs text-slate-500">If the connection drops, select the same file again to resume.</p>
+                )}
+              </div>
+            )}
+            {job?.audioWarning && (
+              <p className="mb-4 rounded-xl border border-amber-400/30 bg-amber-400/5 p-4 text-sm text-amber-200" role="status">
+                {job.audioWarning}
+              </p>
+            )}
             {pollError && <p className="mb-4 rounded-xl border border-rose-500/30 bg-rose-500/5 p-4 text-sm text-rose-300" role="alert">{pollError} Retrying status check…</p>}
             {job && job.status !== "FAILED" && (
               <ol className="mb-5 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6" aria-label="Job progress">

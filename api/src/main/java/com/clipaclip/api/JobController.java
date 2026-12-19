@@ -23,11 +23,14 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartFile;
+import org.springframework.beans.factory.annotation.Value;
 
 @RestController
 public class JobController {
     private final JobService jobService;
     private final ApiRateLimiter rateLimiter;
+    @Value("${clipaclip.jobs.submit-limit:5}")
+    private int submissionLimit = 5;
 
     public JobController(JobService jobService, ApiRateLimiter rateLimiter) {
         this.jobService = jobService;
@@ -53,8 +56,10 @@ public class JobController {
             @RequestParam(name = "manualTimes", required = false) String manualTimes,
             HttpServletRequest request) throws IOException {
         String token = request.getHeader("X-Access-Token");
-        if (!rateLimiter.allow("job-ip:" + request.getRemoteAddr(), 5, Duration.ofMinutes(1))
-                || !rateLimiter.allow("job-token:" + token, 5, Duration.ofMinutes(1))) {
+        if (!rateLimiter.allow(
+                        "job-ip:" + request.getRemoteAddr(), submissionLimit, Duration.ofMinutes(1))
+                || !rateLimiter.allow(
+                        "job-token:" + token, submissionLimit, Duration.ofMinutes(1))) {
             return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
                     .body(Map.of("error", "Too many job requests. Try again in a minute."));
         }
@@ -62,7 +67,7 @@ public class JobController {
                 .body(jobService.createJob(
                         file, captionFont, shape, length, top, facecam, autoFacecam, captions,
                         captionSize, captionColor, captionHighlightColor, audioPreset,
-                        normalizeAudio, manualTimes));
+                                normalizeAudio, manualTimes, JobService.ownerLabelFor(token)));
     }
 
     @GetMapping("/api/jobs/{jobId}")
@@ -105,8 +110,8 @@ public class JobController {
             @RequestBody JobService.RerenderRequest request,
             HttpServletRequest httpRequest) throws IOException {
         String token = httpRequest.getHeader("X-Access-Token");
-        if (!rateLimiter.allow("rerender-ip:" + httpRequest.getRemoteAddr(), 5, Duration.ofMinutes(1))
-                || !rateLimiter.allow("rerender-token:" + token, 5, Duration.ofMinutes(1))) {
+        if (!rateLimiter.allow("rerender-ip:" + httpRequest.getRemoteAddr(), submissionLimit, Duration.ofMinutes(1))
+                || !rateLimiter.allow("rerender-token:" + token, submissionLimit, Duration.ofMinutes(1))) {
             return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
                     .body(Map.of("error", "Too many re-render requests. Try again in a minute."));
         }
@@ -135,6 +140,13 @@ public class JobController {
     public ResponseEntity<Map<String, String>> badRequest(IllegalArgumentException exception) {
         return ResponseEntity.badRequest().body(Map.of(
                 "error", exception.getMessage() == null ? "Invalid request." : exception.getMessage()));
+    }
+
+    @ExceptionHandler(JobService.TooManyRequestsException.class)
+    public ResponseEntity<Map<String, String>> tooManyRequests(
+            JobService.TooManyRequestsException exception) {
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .body(Map.of("error", exception.getMessage()));
     }
 
     @ExceptionHandler(IOException.class)

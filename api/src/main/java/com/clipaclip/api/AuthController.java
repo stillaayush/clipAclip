@@ -8,6 +8,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseCookie;
 import org.springframework.http.ResponseEntity;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
@@ -19,6 +20,8 @@ import org.springframework.web.bind.annotation.RestController;
 public class AuthController {
     private final AccessTokenService accessTokenService;
     private final ApiRateLimiter rateLimiter;
+    @Value("${clipaclip.auth.verify-limit:5}")
+    private int verifyLimit = 5;
 
     public AuthController(AccessTokenService accessTokenService, ApiRateLimiter rateLimiter) {
         this.accessTokenService = accessTokenService;
@@ -29,7 +32,8 @@ public class AuthController {
     public ResponseEntity<?> verify(
             @RequestBody(required = false) VerifyRequest request,
             HttpServletRequest httpRequest) {
-        if (!rateLimiter.allow("auth:" + httpRequest.getRemoteAddr(), 5, Duration.ofMinutes(1))) {
+        if (!rateLimiter.allow(
+                "auth:" + httpRequest.getRemoteAddr(), verifyLimit, Duration.ofMinutes(1))) {
             return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
                     .body(Map.of("error", "Too many access-code attempts. Try again in a minute."));
         }
